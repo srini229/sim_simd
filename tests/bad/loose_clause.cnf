@@ -1,0 +1,8 @@
+c Variable 3 is the AND of the inputs. The last clause belongs to no gate.
+c input_x 1 2
+c 3 e0
+p cnf 3 4
+-3 1 0
+-3 2 0
+3 -1 -2 0
+1 2 0

@@ -1,0 +1,39 @@
+# Inputs that sim must refuse, each with exit status 1: the files, then a part of the message.
+# A file named absent.* does not exist. The line with - runs sim without a file.
+-|usage: sim
+good.v good.genlib extra|usage: sim
+absent.cnf|cannot open absent.cnf
+no_names.cnf|the CNF needs
+empty.cnf|the CNF needs
+literal_past.cnf|a literal past the variables of the p line
+input_past.cnf|an input past the variables of the p line
+not_a_gate.cnf|variable 3 is not a gate of at most 6 inputs
+seven_inputs.cnf|variable 8 is not a gate of at most 6 inputs
+loose_clause.cnf|clauses that are not part of a gate
+no_error_bit.cnf|an error bit that no clause defines
+huge_bit.cnf|a number in huge_bit.cnf cannot be read
+inputs41.cnf|41 inputs to enumerate: at most 40
+absent.v good.genlib|cannot open absent.v
+good.v absent.genlib|cannot open absent.genlib
+good.v no_expression.genlib|gate and2 has no expression
+good.v open_parenthesis.genlib|no closing parenthesis
+good.v bad_operator.genlib|cannot read its expression
+good.v stray_parenthesis.genlib|cannot read its expression
+good.v seven_pins.genlib|has more than 6 inputs
+good.v no_gates.genlib|no GATE lines in no_gates.genlib
+cut_short.v good.genlib|the file ends inside a statement
+cut_declaration.v good.genlib|the file ends inside a statement
+cut_index.v good.genlib|the file ends inside a statement
+positional.v good.genlib|named connections only
+x_digit.v good.genlib|has x or z digits
+assign_width.v good.genlib|assign between 1 and 2 bits
+unknown_gate.v good.genlib|nand9 is not a gate of the library
+wide_pin.v good.genlib|pin a of u1 is not one bit
+no_such_pin.v good.genlib|gate and2 has no pin q
+open_pin.v good.genlib|u1 leaves a pin of and2 open
+loop.v good.genlib|e is in a combinational loop
+undriven.v good.genlib|nothing drives nothing
+no_outputs.v good.genlib|the module has no outputs
+empty.v good.genlib|the module has no outputs
+bad_range.v good.genlib|a number in bad_range.v cannot be read
+bad_constant.v good.genlib|a number in bad_constant.v cannot be read

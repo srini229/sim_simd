@@ -1,0 +1,5 @@
+c A CNF without the lines that name the inputs and the error bits.
+p cnf 3 3
+-3 1 0
+-3 2 0
+3 -1 -2 0

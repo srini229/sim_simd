@@ -1,0 +1,2 @@
+# The gate has no output pin and no = sign.
+GATE and2 1 a*b;

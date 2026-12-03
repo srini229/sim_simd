@@ -1,0 +1,15 @@
+# A library in the spellings that sim reads.
+GATE inv   1  O=!a;            PIN * INV 1 999 1 0 1 0
+GATE and2  2  O=a*b;
+  PIN a NONINV 1 999 1 0 1 0
+  PIN b NONINV 1 999 1 0 1 0
+GATE or2 2 O = a + b ;          # blanks around the operator
+GATE xor2 3
+     O=a^b;                     # a statement of two lines
+GATE andn2 2 O=a&b';            # & is and, a trailing ' is not
+GATE xor3 5 O=(a^b)^c;
+GATE mux2 3 O=(s b)|(s' a);     # two names side by side are an and, | is or
+GATE maj3 4 O=a b + c (a + b);
+GATE zero 0 O=CONST0;
+GATE one 0 O=CONST1;
+LATCH dff 1 Q=D;                # only the GATE statements are read

@@ -1,0 +1,2037 @@
+// Copyright (c) 2026 S Ramprasath
+// Distributed under the Boost Software License, Version 1.0 (see the file LICENSE).
+// SPDX-License-Identifier: BSL-1.0
+// sim: the error metrics of a miter, by simulating every input assignment
+// with the SIMD instructions of the machine it runs on. One file, all four
+// metrics, one thread unless more are asked for.
+//
+//   sim <miter.cnf>               clauses of the gates, "c input_x <variables>" and
+//                                 "c <variable> e<k>" lines
+//   sim <miter.v> <gates.genlib>  a netlist of the library's gates, named connections;
+//                                 its outputs are the bits of e, the last one the sign
+//
+// The circuit becomes an and-inverter graph, whichever file it comes from.
+// The graph is covered with cuts that are one instruction each on the target:
+//   AVX2      and, or, xor, andn on 256 assignments (two inputs each)
+//   AVX-512   vpternlogq, any function of three inputs, on 512 assignments
+//   NEON      and, orr, eor, bic, orn and bsl (a multiplexer) on 128 assignments,
+//             and eor3 and bcax where the CPU has the SHA3 extension
+// A result may be in inverted form, the inversion folded into the
+// instructions that read it. The instructions are written as machine code into executable
+// memory, values in registers, the one read furthest ahead spilled first.
+// The error is formed bit-sliced from the outputs.
+//
+// The cache: the assignments are taken a register at a time, in the order of
+// a counter, and a value changes only when an input it depends on does. The
+// instructions are split into groups by the inputs they depend on. A group
+// runs when one of those changed, which for most is far from every register;
+// where its inputs take the same values again and again, what it computed the
+// first time is kept in a table and copied back (see plan). The error bits
+// are still read for every register.
+//
+// Environment: SIM_THREADS=<t> splits the blocks over t threads (default 1);
+// each thread has its own values and totals, the code is shared, and the
+// counts do not depend on t. SIM_CACHE=0 switches the cache off (every
+// instruction then runs for every register, or block); SIM_CACHE_MB, the
+// memory the tables may take (1024; 0: no tables; with more than one thread
+// there are none); SIM_CACHE_PLAN=1 prints the plan (2: every instruction too).
+//
+// sim --asm <out.s> <files> also writes the code as an assembly file: every
+// instruction with its bytes, with what it computes on the signals of the
+// file, and with the gates of the file (their lines) that it stands for. The
+// file is for reading and checking; an assembler makes the same bytes of it.
+//
+// build: g++ -std=c++17 -O3 -march=native -pthread -o sim sim.cc   (x86-64 or AArch64; -mcpu=native there)
+//        -DNO_AVX512 keeps to AVX2, -DNO_SHA3 to the base NEON instructions
+//        -DPLAN_COSTS=... sets what the plan counts (see PLAN_COSTS); '0,0,0,0,-1e30' takes every table
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include <sys/mman.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
+#ifdef __APPLE__
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#include <sys/sysctl.h>
+#endif
+
+typedef unsigned __int128 u128;
+
+[[noreturn]] static void die(const std::string &why)
+{
+	std::cerr << "sim: " << why << "\n";
+	std::exit(1);
+}
+
+// the six inputs of a truth table: bit r of X[j] is bit j of r
+static const uint64_t X[6] = {0xAAAAAAAAAAAAAAAAull, 0xCCCCCCCCCCCCCCCCull, 0xF0F0F0F0F0F0F0F0ull,
+							  0xFF00FF00FF00FF00ull, 0xFFFF0000FFFF0000ull, 0xFFFFFFFF00000000ull};
+
+// The listing asked for with --asm, or none. What is kept for it alone (the
+// names and the lines of the file) is kept only when it is asked for.
+static FILE *asm_out = nullptr;
+#if defined(__x86_64__)
+static const char *const remark = "#", *const values_reg = "%rdi"; // where a comment starts; the register of the values' memory
+#else
+static const char *const remark = "//", *const values_reg = "x0";
+#endif
+
+static std::string fmt(const char *f, ...)
+{
+	char b[160];
+	va_list a;
+	va_start(a, f);
+	vsnprintf(b, sizeof b, f, a);
+	va_end(a);
+	return b;
+}
+
+// In the listing a value is called by the signal of the file that it is, and
+// ~ in front of a name is the complement.
+static std::string flip(const std::string &s) { return s[0] == '~' ? s.substr(1) : "~" + s; }
+
+// A formula for the listing: the function tt of k <= 3 named values, value j
+// being bit j of the row. The shortest of: one operation on two values, two
+// operations on three, a majority; failing those, s ? f : g with f and g on
+// the other two values.
+static std::string formula(int tt, int k, const std::string *nm)
+{
+	const int mask = (1 << (1 << k)) - 1;
+	static const char *const sym[3] = {" & ", " | ", " ^ "};
+	auto op2 = [](int op, int a, int b) { return op == 0 ? a & b : op == 1 ? a | b : a ^ b; };
+	auto var = [&](int j, int neg) { return (int)(neg ? ~X[j] : X[j]) & mask; };
+	auto lit = [&](int j, int neg) { return neg ? flip(nm[j]) : nm[j]; };
+	tt &= mask;
+	if (tt == 0 || tt == mask) return tt ? "1" : "0";
+	std::string best;
+	auto offer = [&](const std::string &s) {
+		if (best.empty() || s.size() < best.size()) best = s;
+	};
+	for (int a = 0; a < k; ++a)
+	{
+		for (int n = 0; n < 2; ++n)
+			if (tt == var(a, n)) return lit(a, n);
+		for (int b = a + 1; b < k; ++b)
+			for (int op = 0; op < 3; ++op)
+				for (int n = 0; n < (op == 2 ? 2 : 4); ++n)
+				{
+					const int f = op2(op, var(a, n & 1), var(b, n >> 1));
+					const std::string s = lit(a, n & 1) + sym[op] + lit(b, n >> 1);
+					if (f == tt) offer(s);
+					if (k < 3) continue;
+					const int c = 3 - a - b;
+					for (int o = 0; o < 3; ++o)
+						for (int m = 0; m < 4; ++m) // bit 0: the first two complemented; bit 1: the third
+							if (op2(o, m & 1 ? ~f & mask : f, var(c, m >> 1)) == tt)
+								offer((m & 1 ? "~(" + s + ")" : o == op ? s : "(" + s + ")") + sym[o] + lit(c, m >> 1));
+				}
+	}
+	if (k < 3) return best;
+	for (int n = 0; n < 8; ++n)
+	{
+		const int a = var(0, n & 1), b = var(1, n >> 1 & 1), c = var(2, n >> 2);
+		if (((a & b) | (a & c) | (b & c)) == tt) offer("maj(" + lit(0, n & 1) + ", " + lit(1, n >> 1 & 1) + ", " + lit(2, n >> 2) + ")");
+	}
+	if (!best.empty()) return best;
+	for (int s = 0; s < 3; ++s)
+	{
+		const int p = s == 0, q = s == 2 ? 1 : 2;
+		int f[2] = {0, 0};
+		for (int r = 0; r < 8; ++r) f[r >> s & 1] |= (tt >> r & 1) << ((r >> p & 1) | (r >> q & 1) << 1);
+		const std::string two[2] = {nm[p], nm[q]};
+		auto part = [&](int t) {
+			const std::string x = formula(t, 2, two);
+			return x.find(' ') == std::string::npos ? x : "(" + x + ")";
+		};
+		const bool inv = nm[s][0] == '~';
+		offer((inv ? flip(nm[s]) : nm[s]) + " ? " + part(f[!inv]) + " : " + part(f[inv]));
+	}
+	return best;
+}
+
+// And-inverter graph. A literal is 2 * node + inverted; node 0 is the
+// constant 0, so literal 0 is false and 1 true. A node's fanins come before
+// it, and no two nodes are the AND of the same literals.
+struct Aig
+{
+	std::vector<std::array<int, 2>> fan{{0, 0}}; // fanin literals; {0, 0} for the constant and the inputs
+	std::vector<int> ins;                        // the input nodes
+	std::unordered_map<uint64_t, int> known;
+	std::vector<int> from{-1}; // for the listing: the gate of the file (Miter::src) that first made each node
+	int cur = -1;              // the gate that is being read
+
+	int input()
+	{
+		ins.push_back(fan.size());
+		fan.push_back({0, 0}), from.push_back(-1);
+		return 2 * ins.back();
+	}
+	int And(int a, int b)
+	{
+		if (a > b) std::swap(a, b);
+		if (a == 0 || (a ^ b) == 1) return 0;
+		if (a == 1 || a == b) return b;
+		auto [it, fresh] = known.try_emplace((uint64_t)a << 32 | b, 2 * (int)fan.size());
+		if (fresh) fan.push_back({a, b}), from.push_back(cur);
+		return it->second;
+	}
+	// the function of k <= 6 literals with truth table tt (bit r: its value
+	// when in[j] is bit j of r), split on the last literal
+	int func(uint64_t tt, const int *in, int k)
+	{
+		if (k == 0) return tt & 1;
+		const int h = 1 << (k - 1);
+		const uint64_t m = (1ull << h) - 1, f0 = tt & m, f1 = (tt >> h) & m;
+		const int x = in[k - 1];
+		if (f0 == f1) return func(f0, in, k - 1);
+		if (f0 == 0) return And(x, func(f1, in, k - 1));
+		if (f1 == 0) return And(x ^ 1, func(f0, in, k - 1));
+		if (f0 == m) return And(x, func(f1, in, k - 1) ^ 1) ^ 1;
+		if (f1 == m) return And(x ^ 1, func(f0, in, k - 1) ^ 1) ^ 1;
+		const int lo = func(f0, in, k - 1), hi = f1 == (~f0 & m) ? lo ^ 1 : func(f1, in, k - 1);
+		return And(And(x, hi) ^ 1, And(x ^ 1, lo) ^ 1) ^ 1; // x ? hi : lo
+	}
+};
+
+struct Miter
+{
+	Aig g;
+	std::vector<int> e; // the literal of each bit of e, least significant first; the last one is the sign
+	int n_inputs = 0;   // of the circuits, those the miter never reads included
+
+	// For the listing: the file; each of its gates, with its lines; and the
+	// signal that each node is, with ~ where the signal is the complement.
+	struct Gate
+	{
+		int line, last;
+		std::string what;
+	};
+	std::string file;
+	std::vector<Gate> src;
+	std::vector<std::string> label;
+	std::unordered_multimap<int, int> drives; // the gates whose output is a node (or its complement) that an earlier gate made
+	void call(int lit, const std::string &name)
+	{
+		label.resize(g.fan.size());
+		if (lit > 1 && label[lit >> 1].empty()) label[lit >> 1] = (lit & 1 ? "~" : "") + name;
+	}
+};
+
+// A CNF: each variable that is not an input is a gate, its truth table read
+// from the clauses that link it to variables already known.
+static Miter read_cnf(const char *path)
+{
+	std::ifstream f(path);
+	if (!f) die(std::string("cannot open ") + path);
+	Miter m;
+	int nv = 0, n_outputs = -1;
+	std::vector<std::vector<int>> clauses;
+	std::vector<int> inputs, evar, epos, at; // at: the line of each clause
+	int number = 0;
+	for (std::string line; std::getline(f, line);)
+	{
+		++number;
+		std::istringstream ss(line);
+		std::string t, e;
+		int v;
+		if (line.rfind("c input_", 0) == 0)
+			for (ss >> t >> t; ss >> v;) inputs.push_back(v);
+		else if (line.rfind("c n_outputs", 0) == 0) ss >> t >> t >> n_outputs;
+		else if (line.rfind("c n_inputs", 0) == 0) ss >> t >> t >> m.n_inputs;
+		else if (line[0] == 'c')
+		{
+			if (ss >> t >> v >> e && e.size() > 1 && e[0] == 'e' && std::isdigit(e[1]))
+				evar.push_back(v), epos.push_back(std::stoi(e.substr(1)));
+		}
+		else if (line[0] == 'p') ss >> t >> t >> nv;
+		else
+		{
+			std::vector<int> c;
+			for (int l; ss >> l && l;) c.push_back(l);
+			if (!c.empty()) clauses.push_back(c), at.push_back(number);
+		}
+	}
+	if (inputs.empty() || evar.empty()) die("the CNF needs \"c input_x <variables>\" and \"c <variable> e<k>\" lines");
+	std::vector<std::vector<int>> occ(nv + 1);
+	for (size_t i = 0; i < clauses.size(); ++i)
+		for (int l : clauses[i])
+		{
+			if (std::abs(l) > nv) die("a literal past the variables of the p line");
+			occ[std::abs(l)].push_back(i);
+		}
+	std::vector<int> lit(nv + 1, -1); // the literal of each variable, once known
+	for (int v : inputs)
+	{
+		if (v < 1 || v > nv) die("an input past the variables of the p line");
+		lit[v] = m.g.input();
+	}
+	m.n_inputs = std::max<int>(m.n_inputs, inputs.size());
+
+	std::vector<char> used(clauses.size(), 0);
+	for (bool progress = true; progress;)
+	{
+		progress = false;
+		for (int y = 1; y <= nv; ++y)
+		{
+			if (lit[y] >= 0 || occ[y].empty()) continue;
+			// the clauses over y and known variables, and those variables
+			std::vector<int> group, fanin;
+			for (int ci : occ[y])
+			{
+				bool ok = !used[ci];
+				for (int l : clauses[ci]) ok = ok && (std::abs(l) == y || lit[std::abs(l)] >= 0);
+				if (!ok) continue;
+				group.push_back(ci);
+				for (int l : clauses[ci])
+					if (std::abs(l) != y) fanin.push_back(std::abs(l));
+			}
+			std::sort(fanin.begin(), fanin.end());
+			fanin.erase(std::unique(fanin.begin(), fanin.end()), fanin.end());
+			const int k = fanin.size();
+			if (group.empty() || k > 6) continue;
+			// a gate if every row of the fanins leaves y exactly one value
+			uint64_t tt = 0;
+			bool gate = true;
+			for (int r = 0; r < (1 << k) && gate; ++r)
+			{
+				bool allowed[2];
+				for (int yv = 0; yv < 2; ++yv)
+				{
+					allowed[yv] = true;
+					for (int ci : group)
+					{
+						bool sat = false;
+						for (int l : clauses[ci])
+						{
+							const int v = std::abs(l);
+							const int x = v == y ? yv : (r >> (std::lower_bound(fanin.begin(), fanin.end(), v) - fanin.begin())) & 1;
+							sat = sat || x == (l > 0);
+						}
+						allowed[yv] = allowed[yv] && sat;
+					}
+				}
+				gate = allowed[0] != allowed[1];
+				tt |= (uint64_t)allowed[1] << r;
+			}
+			if (!gate) continue;
+			int in[6];
+			for (int j = 0; j < k; ++j) in[j] = lit[fanin[j]];
+			if (asm_out)
+			{
+				int lo = INT_MAX, hi = 0;
+				for (int ci : group) lo = std::min(lo, at[ci]), hi = std::max(hi, at[ci]);
+				m.g.cur = m.src.size();
+				m.src.push_back({lo, hi, "x" + std::to_string(y)});
+			}
+			lit[y] = m.g.func(tt, in, k);
+			if (asm_out && m.g.from[lit[y] >> 1] != m.g.cur) m.drives.emplace(lit[y] >> 1, m.g.cur);
+			for (int ci : group) used[ci] = 1;
+			progress = true;
+		}
+	}
+	for (int y = 1; y <= nv; ++y)
+		if (lit[y] < 0 && !occ[y].empty()) die("variable " + std::to_string(y) + " is not a gate of at most 6 inputs");
+	if (std::count(used.begin(), used.end(), 0)) die("clauses that are not part of a gate");
+	if (asm_out) // variable y is x<y>; the inputs first, as a gate may be a copy of one
+	{
+		for (int v : inputs) m.call(lit[v], "x" + std::to_string(v));
+		for (int y = 1; y <= nv; ++y)
+			if (lit[y] >= 0) m.call(lit[y], "x" + std::to_string(y));
+	}
+
+	// The sign is the bit at n_outputs - 1 (the highest one without that
+	// line). Positions between it and the highest other bit have no variable:
+	// they were copies of the sign, which therefore sits just above that bit.
+	if (n_outputs < 0) n_outputs = 1 + *std::max_element(epos.begin(), epos.end());
+	int top = -1;
+	for (int p : epos)
+		if (p != n_outputs - 1) top = std::max(top, p);
+	m.e.assign(top + 2, 0);
+	for (size_t j = 0; j < evar.size(); ++j)
+	{
+		if (evar[j] < 1 || evar[j] > nv || lit[evar[j]] < 0) die("an error bit that no clause defines");
+		m.e[epos[j] == n_outputs - 1 ? top + 1 : epos[j]] = lit[evar[j]];
+	}
+	return m;
+}
+
+struct Cell
+{
+	std::string out;               // the output pin
+	std::vector<std::string> pins; // the input pins, in the order the expression names them
+	uint64_t tt = 0;
+};
+
+// A genlib library: "GATE <name> <area> <out>=<expression>;" with ! or a
+// trailing ' for not, * or & (or nothing) for and, ^ for xor, + or | for or,
+// parentheses, CONST0 and CONST1. The PIN lines are skipped.
+static std::map<std::string, Cell> read_genlib(const char *path)
+{
+	std::ifstream f(path);
+	if (!f) die(std::string("cannot open ") + path);
+	std::string text;
+	for (std::string line; std::getline(f, line);) text += line.substr(0, line.find('#')) + "\n";
+	std::map<std::string, Cell> lib;
+	std::istringstream ss(text);
+	for (std::string t, name, area, s; ss >> t;)
+	{
+		if (t != "GATE") continue;
+		ss >> name >> area;
+		std::getline(ss, s, ';');
+		Cell c;
+		size_t p = s.find('=');
+		if (p == std::string::npos) die("genlib: gate " + name + " has no expression");
+		std::istringstream(s.substr(0, p)) >> c.out;
+		++p;
+		auto skip = [&] { while (p < s.size() && std::isspace(s[p])) ++p; };
+		auto starts_atom = [&] { skip(); return p < s.size() && (s[p] == '!' || s[p] == '(' || std::isalnum(s[p]) || s[p] == '_'); };
+		std::function<uint64_t()> atom, product, sum;
+		atom = [&]() -> uint64_t {
+			uint64_t v;
+			skip();
+			if (p < s.size() && s[p] == '!') ++p, v = ~atom();
+			else if (p < s.size() && s[p] == '(')
+			{
+				++p, v = sum(), skip();
+				if (p == s.size() || s[p++] != ')') die("genlib: gate " + name + ": no closing parenthesis");
+			}
+			else
+			{
+				const size_t q = p;
+				while (p < s.size() && (std::isalnum(s[p]) || s[p] == '_' || s[p] == '[' || s[p] == ']')) ++p;
+				const std::string pin = s.substr(q, p - q);
+				if (pin.empty()) die("genlib: gate " + name + ": cannot read its expression");
+				if (pin == "CONST0" || pin == "CONST1") v = pin == "CONST1" ? ~0ull : 0;
+				else
+				{
+					size_t j = std::find(c.pins.begin(), c.pins.end(), pin) - c.pins.begin();
+					if (j == c.pins.size()) c.pins.push_back(pin);
+					if (j >= 6) die("genlib: gate " + name + " has more than 6 inputs");
+					v = X[j];
+				}
+			}
+			for (skip(); p < s.size() && s[p] == '\''; skip()) ++p, v = ~v;
+			return v;
+		};
+		product = [&] {
+			uint64_t v = atom();
+			for (;;)
+			{
+				skip();
+				if (p < s.size() && (s[p] == '*' || s[p] == '&')) ++p, v &= atom();
+				else if (starts_atom()) v &= atom();
+				else return v;
+			}
+		};
+		sum = [&] {
+			uint64_t v = product();
+			for (;;)
+			{
+				skip();
+				if (p < s.size() && s[p] == '^') ++p, v ^= product();
+				else if (p < s.size() && (s[p] == '+' || s[p] == '|')) ++p, v |= product();
+				else return v;
+			}
+		};
+		c.tt = sum();
+		skip();
+		if (p != s.size()) die("genlib: gate " + name + ": cannot read its expression");
+		if (c.pins.size() < 6) c.tt &= (1ull << (1 << c.pins.size())) - 1;
+		lib[name] = c;
+	}
+	if (lib.empty()) die(std::string("no GATE lines in ") + path);
+	return lib;
+}
+
+// A structural Verilog module: input, output and wire declarations (scalars
+// and vectors), instances of the library's gates with named connections, and
+// assign between nets or constants. Statements may come in any order.
+static Miter read_verilog(const char *path, const std::map<std::string, Cell> &lib)
+{
+	std::ifstream f(path);
+	if (!f) die(std::string("cannot open ") + path);
+	const std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+	std::vector<std::string> tok;
+	std::vector<int> tline; // the line of each token
+	int line = 1;
+	size_t counted = 0;
+	auto add = [&](size_t q, const std::string &t) {
+		for (; counted < q; ++counted) line += s[counted] == '\n';
+		tok.push_back(t), tline.push_back(line);
+	};
+	auto past = [&](size_t p, const char *end) { p = s.find(end, p); return p == std::string::npos ? s.size() : p + std::strlen(end); };
+	for (size_t p = 0; p < s.size();)
+	{
+		const char c = s[p];
+		const size_t q = p;
+		if (std::isspace(c)) ++p;
+		else if (!s.compare(p, 2, "//")) p = past(p, "\n");
+		else if (!s.compare(p, 2, "/*")) p = past(p, "*/");
+		else if (!s.compare(p, 2, "(*") && s.compare(p, 3, "(*)")) p = past(p, "*)"); // an attribute
+		else if (c == '\\') // an escaped name, up to the next blank
+		{
+			while (p < s.size() && !std::isspace(s[p])) ++p;
+			add(q, s.substr(q + 1, p - q - 1));
+		}
+		else if (std::isalnum(c) || c == '_' || c == '$') // a name or a number such as 1'b0
+		{
+			while (p < s.size() && (std::isalnum(s[p]) || s[p] == '_' || s[p] == '$' || s[p] == '\'')) ++p;
+			add(q, s.substr(q, p - q));
+		}
+		else add(q, std::string(1, c)), ++p;
+	}
+
+	Miter m;
+	struct Net
+	{
+		std::string name;
+		int lit = -1, inst = -1, same = -1; // its literal once known; the instance that drives it; the net it is assigned
+	};
+	struct Inst
+	{
+		const Cell *cell;
+		std::vector<int> pin;
+		int line, last;   // its lines in the file
+		std::string name; // for the listing: the gate and the instance
+	};
+	std::vector<Net> net;
+	std::vector<Inst> inst;
+	std::vector<int> outs;
+	std::unordered_map<std::string, int> id;
+	std::map<std::string, std::pair<int, int>> range; // of each vector: [first:second]
+	auto net_of = [&](const std::string &name) {
+		auto [it, fresh] = id.try_emplace(name, net.size());
+		if (fresh) net.push_back({name});
+		return it->second;
+	};
+	const int zero = net_of("1'b0"), one = net_of("1'b1");
+	net[zero].lit = 0, net[one].lit = 1;
+
+	size_t p = 0;
+	auto get = [&]() -> const std::string & {
+		if (p == tok.size()) die("Verilog: the file ends inside a statement");
+		return tok[p++];
+	};
+	// the token that get would return, or nothing at the end of the file
+	auto peek = [&]() -> const std::string & {
+		static const std::string none;
+		return p < tok.size() ? tok[p] : none;
+	};
+	auto expect = [&](const char *t) {
+		if (get() != t) die(std::string("Verilog: expected ") + t + " before " + (p < tok.size() ? tok[p] : "the end") + " (named connections only)");
+	};
+	auto bits_of = [&](const std::string &name, int from, int to) { // bits from..to of a vector, the last one least significant
+		std::vector<int> b;
+		for (int i = to;; i += from > to ? 1 : -1)
+		{
+			b.push_back(net_of(name + "[" + std::to_string(i) + "]"));
+			if (i == from) return b;
+		}
+	};
+	// the nets of an operand, least significant first
+	std::function<std::vector<int>()> operand = [&]() {
+		const std::string t = get();
+		std::vector<int> b;
+		if (t == "{") // a concatenation: its last part is the least significant
+		{
+			std::vector<std::vector<int>> parts;
+			do parts.push_back(operand());
+			while (get() == ",");
+			for (size_t i = parts.size(); i-- > 0;) b.insert(b.end(), parts[i].begin(), parts[i].end());
+		}
+		else if (const size_t q = t.find('\''); q != std::string::npos) // a sized constant
+		{
+			size_t d = q + 1 + (std::tolower(t[q + 1]) == 's');
+			const int base = std::tolower(t[d]) == 'b' ? 2 : std::tolower(t[d]) == 'h' ? 16 : std::tolower(t[d]) == 'o' ? 8 : 10;
+			const std::string digits = t.substr(d + 1);
+			if (digits.find_first_of("xXzZ?") != std::string::npos) die("Verilog: constant " + t + " has x or z digits");
+			const uint64_t value = std::stoull(digits, nullptr, base);
+			for (int i = 0; i < std::stoi(t.substr(0, q)); ++i) b.push_back(i < 64 && ((value >> i) & 1) ? one : zero);
+		}
+		else if (peek() == "[")
+		{
+			++p;
+			const int from = std::stoi(get()), to = peek() == ":" ? (++p, std::stoi(get())) : from;
+			expect("]");
+			b = bits_of(t, from, to);
+		}
+		else if (auto r = range.find(t); r != range.end()) b = bits_of(t, r->second.first, r->second.second);
+		else b.push_back(net_of(t));
+		return b;
+	};
+
+	while (p < tok.size())
+	{
+		const std::string t = get();
+		if (t == "endmodule") break;
+		if (t == "module")
+			while (get() != ";") {} // the port list: the declarations follow
+		else if (t == "input" || t == "output" || t == "wire")
+		{
+			while (peek() == "wire" || peek() == "reg" || peek() == "signed") ++p;
+			bool vec = peek() == "[";
+			int from = 0, to = 0;
+			if (vec) ++p, from = std::stoi(get()), expect(":"), to = std::stoi(get()), expect("]");
+			for (std::string sep = ","; sep == ","; sep = get())
+			{
+				const std::string name = get();
+				if (vec) range[name] = {from, to};
+				for (int b : vec ? bits_of(name, from, to) : std::vector<int>{net_of(name)})
+				{
+					if (t == "input") net[b].lit = m.g.input();
+					if (t == "input" && asm_out) m.call(net[b].lit, net[b].name); // an input keeps its own name
+					if (t == "output") outs.push_back(b);
+				}
+			}
+		}
+		else if (t == "assign")
+		{
+			const auto l = operand();
+			expect("=");
+			const auto r = operand();
+			expect(";");
+			if (l.size() != r.size()) die("Verilog: assign between " + std::to_string(l.size()) + " and " + std::to_string(r.size()) + " bits");
+			for (size_t i = 0; i < l.size(); ++i) net[l[i]].same = r[i];
+		}
+		else
+		{
+			auto c = lib.find(t);
+			if (c == lib.end()) die("Verilog: " + t + " is not a gate of the library");
+			const Cell &cell = c->second;
+			Inst in{&cell, std::vector<int>(cell.pins.size(), -1), tline[p - 1], 0, ""};
+			int out = -1;
+			const std::string name = get();
+			if (asm_out) in.name = t + " " + name;
+			expect("(");
+			while (peek() != ")")
+			{
+				expect(".");
+				const std::string pin = get();
+				expect("(");
+				const auto b = operand();
+				expect(")");
+				if (b.size() != 1) die("Verilog: pin " + pin + " of " + name + " is not one bit");
+				const size_t j = std::find(cell.pins.begin(), cell.pins.end(), pin) - cell.pins.begin();
+				if (pin == cell.out) out = b[0];
+				else if (j < cell.pins.size()) in.pin[j] = b[0];
+				else die("Verilog: gate " + t + " has no pin " + pin);
+				if (peek() == ",") ++p;
+			}
+			++p;
+			expect(";");
+			in.last = tline[p - 1];
+			if (out < 0 || std::count(in.pin.begin(), in.pin.end(), -1)) die("Verilog: " + name + " leaves a pin of " + t + " open");
+			net[out].inst = inst.size();
+			inst.push_back(in);
+		}
+	}
+
+	// each net's literal, from its driver's
+	std::vector<char> busy(net.size(), 0);
+	std::function<int(int)> lit = [&](int n) {
+		if (net[n].lit >= 0) return net[n].lit;
+		if (busy[n]) die("Verilog: " + net[n].name + " is in a combinational loop");
+		busy[n] = 1;
+		int l;
+		if (net[n].same >= 0) l = lit(net[n].same);
+		else if (net[n].inst >= 0)
+		{
+			const Inst &g = inst[net[n].inst];
+			int in[6];
+			for (size_t j = 0; j < g.pin.size(); ++j) in[j] = lit(g.pin[j]);
+			if (asm_out) m.g.cur = m.src.size(), m.src.push_back({g.line, g.last, g.name});
+			l = m.g.func(g.cell->tt, in, g.pin.size());
+			if (asm_out && m.g.from[l >> 1] != m.g.cur) m.drives.emplace(l >> 1, m.g.cur);
+		}
+		else die("Verilog: nothing drives " + net[n].name);
+		return net[n].lit = l;
+	};
+	for (int o : outs) m.e.push_back(lit(o));
+	if (m.e.empty()) die("Verilog: the module has no outputs");
+	if (asm_out) // a node is called by the first net of the file that it is: one that a gate drives, before one that is assigned
+		for (int assigned = 0; assigned < 2; ++assigned)
+			for (const Net &x : net)
+				if (x.lit >= 0 && (x.same >= 0) == assigned) m.call(x.lit, x.name);
+	m.n_inputs = m.g.ins.size();
+	return m;
+}
+
+// The miter of the files named on the command line.
+static Miter read(const std::vector<const char *> &files)
+{
+	try
+	{
+		Miter m = files.size() == 2 ? read_verilog(files[0], read_genlib(files[1])) : read_cnf(files[0]);
+		m.file = files[0];
+		m.file.erase(0, m.file.rfind('/') + 1);
+		return m;
+	}
+	catch (const std::exception &e) // from the standard library, where it is given a number that is none
+	{
+		die(std::string("a number in ") + files[0] + " cannot be read (" + e.what() + ")");
+	}
+}
+
+// An instruction on the values p, q and r. ANDN is ~p & q, ORN p | ~q, BCAX
+// p ^ (q & ~r), MUX p ? q : r; TERN is any function, its truth table the
+// instruction's immediate.
+enum Kind : uint8_t { NONE, AND, OR, XOR, ANDN, ORN, XOR3, BCAX, MUX, TERN };
+
+static uint8_t kind_tt(Kind k, uint8_t p, uint8_t q, uint8_t r)
+{
+	switch (k)
+	{
+	case AND: return p & q;
+	case OR: return p | q;
+	case XOR: return p ^ q;
+	case ANDN: return ~p & q;
+	case ORN: return p | ~q;
+	case XOR3: return p ^ q ^ r;
+	case BCAX: return p ^ (q & ~r);
+	case MUX: return (p & q) | (~p & r);
+	default: return 0;
+	}
+}
+
+struct Target
+{
+	const char *name;
+	int regs, words, cut; // registers; 64-bit words per register; inputs of the widest instruction
+	std::vector<Kind> kinds;
+};
+
+static Target target()
+{
+#if defined(__x86_64__)
+#ifndef NO_AVX512
+	if (__builtin_cpu_supports("avx512f")) return {"AVX-512", 32, 8, 3, {TERN}};
+#endif
+	if (!__builtin_cpu_supports("avx2")) die("this CPU has no AVX2");
+	return {"AVX2", 16, 4, 2, {AND, OR, XOR, ANDN}};
+#elif defined(__aarch64__)
+	bool sha3 = false;
+#ifndef NO_SHA3
+#ifdef __APPLE__
+	int has = 0;
+	size_t len = sizeof has;
+	sha3 = !sysctlbyname("hw.optional.armv8_2_sha3", &has, &len, nullptr, 0) && has;
+#else
+	sha3 = getauxval(AT_HWCAP) & (1ul << 17); // HWCAP_SHA3
+#endif
+#endif
+	// v8-v15 belong to the caller, which leaves 24 registers
+	if (sha3) return {"NEON with SHA3", 24, 2, 3, {AND, OR, XOR, ANDN, ORN, MUX, XOR3, BCAX}};
+	return {"NEON", 24, 2, 3, {AND, OR, XOR, ANDN, ORN, MUX}};
+#else
+#error "sim generates x86-64 or AArch64 code"
+#endif
+}
+
+// one instruction: out = kind(in[0], in[1], in[2]) on values (TERN: the
+// function tt of the k values, in[j] bit j of its row)
+struct Op
+{
+	Kind kind;
+	uint8_t tt;
+	int k, out, in[3];
+};
+
+struct Output
+{
+	int val;  // the value, or -1 for a constant
+	bool inv; // to be inverted (a constant: 1)
+};
+
+struct Mapped
+{
+	int n = 0;           // inputs read: values 0..n-1; instruction i computes value n + i
+	std::vector<int> in; // which input of the circuit each of those is
+	std::vector<Op> ops;
+	std::vector<Output> outs;
+	int ands = 0; // AND nodes the error bits depend on
+	// for the listing: the name of each value, the gates of the file that each instruction stands for, what each output is
+	std::vector<std::string> name, gates, out_is;
+};
+
+// Covers the graph with cuts of at most tg.cut leaves, each one instruction.
+// From the inputs up, every node gets its cuts (leaf sets that fix its value,
+// with its truth table on them), merged from its fanins' cuts, and picks the
+// one of least area flow: 1 for its instruction plus the flow of the leaves,
+// a node's flow shared between the nodes that read it. A node is held
+// inverted when that makes its cut an instruction, and the leaves' own
+// inversions are folded into the truth table first. Then, from the error bits
+// down, only the nodes that a chosen cut reads are kept.
+static Mapped map(const Miter &m, const Target &tg)
+{
+	const Aig &g = m.g;
+	const int N = g.fan.size();
+	auto is_and = [&](int v) { return g.fan[v][0] || g.fan[v][1]; };
+
+	struct Insn
+	{
+		Kind kind = NONE;
+		uint8_t role[3] = {0, 1, 2}; // the leaf in each of p, q, r
+		bool neg = false;            // the instruction computes the complement
+	};
+	// the instruction for each truth table of 2 and of 3 leaves
+	Insn table[4][256];
+	for (int k = 2; k <= tg.cut; ++k)
+	{
+		const int mask = (1 << (1 << k)) - 1;
+		for (Kind kind : tg.kinds)
+		{
+			if (kind == TERN)
+			{
+				for (int tt = 0; tt <= mask; ++tt) table[k][tt].kind = TERN;
+				continue;
+			}
+			if ((kind >= XOR3 ? 3 : 2) != k) continue;
+			// the values in every order
+			static const uint8_t orders[2][6][3] = {{{0, 1, 2}, {1, 0, 2}}, {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}};
+			for (int i = 0; i < (k == 3 ? 6 : 2); ++i)
+			{
+				const uint8_t *role = orders[k - 2][i];
+				const int tt = kind_tt(kind, X[role[0]], X[role[1]], X[role[2]]) & mask;
+				table[k][tt] = {kind, {role[0], role[1], role[2]}, false};
+				if (table[k][~tt & mask].kind == NONE) table[k][~tt & mask] = {kind, {role[0], role[1], role[2]}, true};
+			}
+		}
+	}
+
+	// the nodes the error bits depend on, and how many times each is read
+	std::vector<int> refs(N, 0);
+	for (int l : m.e) ++refs[l >> 1];
+	for (int v = N; v-- > 1;)
+		if (refs[v] && is_and(v))
+			for (int l : g.fan[v]) ++refs[l >> 1];
+
+	struct Cut
+	{
+		int leaf[3], n;
+		uint8_t tt;
+		float flow;
+	};
+	// the truth table of cut a on the leaves of the larger cut c
+	auto stretch = [](const Cut &a, const Cut &c) {
+		int at[3] = {};
+		for (int j = 0; j < a.n; ++j) at[j] = std::find(c.leaf, c.leaf + c.n, a.leaf[j]) - c.leaf;
+		uint8_t tt = 0;
+		for (int r = 0; r < (1 << c.n); ++r)
+		{
+			int q = 0;
+			for (int j = 0; j < a.n; ++j) q |= ((r >> at[j]) & 1) << j;
+			tt |= ((a.tt >> q) & 1) << r;
+		}
+		return tt;
+	};
+	std::vector<std::vector<Cut>> cuts(N);
+	std::vector<Cut> best(N);
+	std::vector<Insn> how(N);
+	std::vector<float> flow(N, 0);
+	Mapped r;
+	for (int v = 1; v < N; ++v)
+	{
+		if (!refs[v] || !is_and(v)) continue;
+		++r.ands;
+		std::vector<Cut> side[2], cs;
+		for (int i = 0; i < 2; ++i)
+		{
+			const int u = g.fan[v][i] >> 1;
+			side[i] = cuts[u];
+			side[i].push_back({{u, 0, 0}, 1, 0x2, flow[u]}); // the fanin itself
+		}
+		float least = 1e30f;
+		for (const Cut &a : side[0])
+			for (const Cut &b : side[1])
+			{
+				Cut c{};
+				bool fits = true;
+				for (int i = 0, j = 0; fits && (i < a.n || j < b.n);)
+				{
+					const int x = j == b.n || (i < a.n && a.leaf[i] <= b.leaf[j]) ? a.leaf[i] : b.leaf[j];
+					i += i < a.n && a.leaf[i] == x, j += j < b.n && b.leaf[j] == x;
+					if (c.n == tg.cut) fits = false;
+					else c.leaf[c.n++] = x;
+				}
+				if (!fits || c.n < 2) continue;
+				if (std::any_of(cs.begin(), cs.end(), [&](const Cut &o) { return o.n == c.n && std::equal(c.leaf, c.leaf + c.n, o.leaf); })) continue;
+				const int mask = (1 << (1 << c.n)) - 1;
+				c.tt = (stretch(a, c) ^ (g.fan[v][0] & 1 ? mask : 0)) & (stretch(b, c) ^ (g.fan[v][1] & 1 ? mask : 0));
+				// a cut whose function ignores a leaf is not used
+				bool all = true;
+				uint8_t held = c.tt;
+				for (int j = 0; j < c.n; ++j)
+				{
+					const uint8_t x = X[j] & mask, hi = (c.tt & x) >> (1 << j), lo = c.tt & ~x;
+					all = all && hi != lo;
+					if (how[c.leaf[j]].neg) held = ((held & x) >> (1 << j)) | ((held & ~x) << (1 << j));
+					c.flow += flow[c.leaf[j]];
+				}
+				if (!all) continue;
+				cs.push_back(c);
+				const Insn &in = table[c.n][held & mask];
+				if (in.kind != NONE && 1 + c.flow < least) least = 1 + c.flow, best[v] = c, best[v].tt = held & mask, how[v] = in;
+			}
+		flow[v] = least / refs[v];
+		std::sort(cs.begin(), cs.end(), [](const Cut &a, const Cut &b) { return a.flow < b.flow; });
+		if (cs.size() > 8) cs.resize(8);
+		cuts[v].swap(cs);
+	}
+
+	std::vector<char> need(N, 0);
+	for (int l : m.e) need[l >> 1] = 1;
+	for (int v = N; v-- > 1;)
+		if (need[v] && is_and(v))
+			for (int j = 0; j < best[v].n; ++j) need[best[v].leaf[j]] = 1;
+	std::vector<int> val(N, -1);
+	for (size_t i = 0; i < g.ins.size(); ++i)
+		if (need[g.ins[i]]) val[g.ins[i]] = r.n++, r.in.push_back(i);
+	for (int v = 1; v < N; ++v)
+		if (need[v] && is_and(v))
+		{
+			Op o{how[v].kind, best[v].tt, best[v].n, val[v] = r.n + (int)r.ops.size(), {}};
+			for (int j = 0; j < o.k; ++j) o.in[j] = val[best[v].leaf[how[v].role[j]]];
+			r.ops.push_back(o);
+		}
+	for (int l : m.e) r.outs.push_back({val[l >> 1], bool((l & 1) ^ how[l >> 1].neg)});
+
+	// For the listing. A value is called by the signal it is; a result
+	// in inverted form is the complement of its node. An instruction stands for
+	// the gates whose nodes lie between its node and the leaves of its cut.
+	if (asm_out)
+	{
+		r.name.resize(r.n);
+		for (int v = 1; v < N; ++v)
+		{
+			if (val[v] < 0) continue;
+			std::string s = (size_t)v < m.label.size() ? m.label[v] : "";
+			if (s.empty()) s = val[v] < r.n ? "input" + std::to_string(r.in[val[v]]) : "v" + std::to_string(val[v] - r.n);
+			else if (how[v].neg) s = flip(s);
+			if (val[v] < r.n)
+			{
+				r.name[val[v]] = s;
+				continue;
+			}
+			r.name.push_back(s);
+			std::vector<int> cone{v}, ids;
+			const int *leaf = best[v].leaf, *end = leaf + best[v].n;
+			for (auto [it, last] = m.drives.equal_range(v); it != last; ++it) ids.push_back(it->second);
+			for (size_t i = 0; i < cone.size(); ++i)
+			{
+				if (g.from[cone[i]] >= 0) ids.push_back(g.from[cone[i]]);
+				for (int l : g.fan[cone[i]])
+					if (is_and(l >> 1) && std::find(leaf, end, l >> 1) == end && std::find(cone.begin(), cone.end(), l >> 1) == cone.end())
+						cone.push_back(l >> 1);
+			}
+			std::sort(ids.begin(), ids.end(), [&](int a, int b) { return m.src[a].line != m.src[b].line ? m.src[a].line < m.src[b].line : a < b; });
+			ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+			std::string from;
+			for (int id : ids)
+			{
+				const Miter::Gate &s = m.src[id];
+				from += (from.empty() ? "" : ", ") + m.file + ":" + std::to_string(s.line) + (s.last > s.line ? "-" + std::to_string(s.last) : "") + " " + s.what;
+			}
+			r.gates.push_back(from);
+		}
+	}
+	return r;
+}
+
+// The instructions as machine code, in fragments: each is void code(uint64_t
+// *V), V the values' memory, tg.words words a slot. A fragment reads what it
+// does not compute from given slots and stores what others need to given
+// slots (see generate). Inside it a value lives in a register from the
+// instruction that makes it; when a register is needed and none is free, the
+// value read furthest ahead goes to memory.
+struct Jit
+{
+	enum : int { DEAD = -1, END = INT_MAX };
+	struct Reg
+	{
+		int val = -1, next = DEAD; // the value held and the instruction that reads it next
+		bool dirty = false;        // not in memory
+	};
+	const Target &tg;
+	std::vector<uint8_t> code;
+	Reg reg[32];
+	std::vector<int> where, mem;        // of each value: its register and its slot, or -1
+	std::vector<int> free_slots, dying; // spill slots free now, and those free once the instruction is out
+	std::vector<int> home;              // of each value that is an output as it is held: that output, or -1
+	const std::vector<int> *to = nullptr; // the slot of each output of the fragment being generated
+	int fixed = 0, slots = 0, most = 0; // values below fixed (read from memory) keep their slots; most: slots in use, over the fragments
+	uint32_t pinned = 0;                // registers the instruction being generated still reads
+	size_t gates = 0, moves = 0;
+	// for the listing: the fragment being generated; the lines before it; what
+	// the gate being generated computes; what the next instruction is for
+	const Mapped *cur = nullptr;
+	std::string head, says, why;
+
+	Jit(const Target &t) : tg(t) {}
+
+	// A line of the listing: the instruction whose bytes are code[at ...], its
+	// bytes (on AArch64 as one word), and what it is for.
+	void listed(size_t at, const std::string &insn)
+	{
+		std::string bytes;
+#if defined(__x86_64__)
+		for (size_t i = at; i < code.size(); ++i) bytes += fmt(i > at ? " %02x" : "%02x", code[i]);
+		const int wide_as = 27;
+#else
+		bytes = fmt("%02x%02x%02x%02x", code[at + 3], code[at + 2], code[at + 1], code[at]);
+		const int wide_as = 9;
+#endif
+		if (why.empty()) fprintf(asm_out, "\t%-47s %s %s\n", insn.c_str(), remark, bytes.c_str());
+		else fprintf(asm_out, "\t%-47s %s %-*s %s\n", insn.c_str(), remark, wide_as, bytes.c_str(), why.c_str());
+		why.clear();
+	}
+
+#if defined(__x86_64__)
+	// VEX.256.66.0F op: dst = src1 op src2, src2 register b or slot (b < 0)
+	void vex(uint8_t op, int dst, int src1, int b, int slot)
+	{
+		const size_t at = code.size();
+		const int r = dst >> 3, x = b >= 0 ? b >> 3 : 0;
+		if (!x) code.insert(code.end(), {0xC5, uint8_t((!r) << 7 | (~src1 & 15) << 3 | 5)});
+		else code.insert(code.end(), {0xC4, uint8_t((!r) << 7 | 1 << 6 | (!x) << 5 | 1), uint8_t((~src1 & 15) << 3 | 5)});
+		code.push_back(op);
+		modrm(dst, b, 32L * slot, 1);
+		if (asm_out) text(at, op, dst, src1, b, 32L * slot, -1);
+	}
+	// EVEX.512.66.<map>.W1 op: dst, src1, src2 (register b or slot), then the immediate if any
+	void evex(int map, uint8_t op, int dst, int src1, int b, int slot, int imm = -1)
+	{
+		const size_t at = code.size();
+		const int rm = b >= 0 ? b : 0;
+		code.insert(code.end(), {0x62, uint8_t((~dst >> 3 & 1) << 7 | (~rm >> 4 & 1) << 6 | (~rm >> 3 & 1) << 5 | (~dst >> 4 & 1) << 4 | map),
+								 uint8_t(0x80 | (~src1 & 15) << 3 | 5), uint8_t(0x40 | (~src1 >> 4 & 1) << 3), op});
+		modrm(dst, b, 64L * slot, 64);
+		if (imm >= 0) code.push_back(imm);
+		if (asm_out) text(at, op, dst, src1, b, 64L * slot, imm);
+	}
+	// The instruction as the GNU assembler reads it: the sources first, the
+	// destination last. {disp8} keeps the one-byte offset 0 that modrm writes.
+	void text(size_t at, uint8_t op, int dst, int src1, int b, long disp, int imm)
+	{
+		const char *const name = op == 0xDB ? "vpand" : op == 0xEB ? "vpor" : op == 0xEF ? "vpxor" : op == 0xDF ? "vpandn" : op == 0x76 ? "vpcmpeqd"
+								 : op == 0x25 ? "vpternlogq" : wide() ? "vmovdqa64" : "vmovdqa";
+		const char z = wide() ? 'z' : 'y';
+		const std::string rm = b >= 0 ? fmt("%%%cmm%d", z, b) : fmt("%ld(%%rdi)", disp), d = fmt("%%%cmm%d", z, dst);
+		std::string s = fmt("%s%-11s ", b < 0 && !disp ? "{disp8} " : "", name);
+		if (op == 0x7F) s += d + ", " + rm;
+		else if (op == 0x6F) s += rm + ", " + d;
+		else s += (imm >= 0 ? fmt("$0x%02x, ", imm) : "") + rm + fmt(", %%%cmm%d, ", z, src1) + d;
+		listed(at, s);
+	}
+	// register b, or [rdi + disp]; a one-byte displacement counts in units of scale
+	void modrm(int dst, int b, long disp, int scale)
+	{
+		if (b >= 0) code.push_back(0xC0 | (dst & 7) << 3 | (b & 7));
+		else if (disp / scale < 128) code.insert(code.end(), {uint8_t(0x47 | (dst & 7) << 3), uint8_t(disp / scale)});
+		else
+		{
+			code.push_back(0x87 | (dst & 7) << 3);
+			for (int k = 0; k < 4; ++k) code.push_back(disp >> (8 * k));
+		}
+	}
+	bool wide() const { return tg.words == 8; }
+	void move(uint8_t op, int r, int b, int slot) { ++moves, wide() ? evex(1, op, r, 0, b, slot) : vex(op, r, 0, b, slot); }
+	void load(int r, int slot) { move(0x6F, r, -1, slot); } // vmovdqa
+	void store(int r, int slot) { move(0x7F, r, -1, slot); }
+	void copy(int d, int s) { move(0x6F, d, s, 0); }
+	void all_ones(int r) { wide() ? evex(3, 0x25, r, r, r, 0, 0xFF) : vex(0x76, r, r, r, 0); } // vpternlogq; vpcmpeqd
+	// d = ~s; AVX2 has no not, so it needs a register of ones
+	void invert(int d, int s, int ones) { wide() ? evex(3, 0x25, d, s, s, 0, 0x55) : vex(0xEF, d, s, ones, 0); }
+	void finish() // vzeroupper; ret
+	{
+		code.insert(code.end(), {0xC5, 0xF8, 0x77});
+		if (asm_out) listed(code.size() - 3, "vzeroupper");
+		code.push_back(0xC3);
+		if (asm_out) listed(code.size() - 1, "ret");
+	}
+
+	void gate(const Op &o, const int *next, int out_next)
+	{
+		int v[3] = {o.in[0], o.in[1], o.in[2]}, r[3], s[3];
+		bool died[3] = {};
+		for (int j = 0; j < o.k; ++j) died[j] = next[j] == DEAD;
+		if (!wide())
+		{
+			// dst = p op q: p in a register, q there or in memory
+			static const uint8_t opcode[] = {0, 0xDB, 0xEB, 0xEF, 0xDF}; // vpand, vpor, vpxor, vpandn
+			if (o.kind != ANDN && where[v[0]] < 0 && where[v[1]] >= 0) std::swap(v[0], v[1]);
+			const int p = ensure(v[0]), q = where[v[1]], qs = mem[v[1]];
+			reads(o, next);
+			const int d = take();
+			why = says;
+			vex(opcode[o.kind], d, p, q, qs);
+			return made(d, o.out, out_next);
+		}
+		// vpternlogq a, b, c, imm: a = imm[4a + 2b + c] bit by bit, a and b
+		// registers, c a register or memory. Two values: b and c, and a
+		// table that ignores a. Three: a is one that is read here for the
+		// last time, else a copy.
+		int a = -1, b, c = -1, d;
+		for (int j = 0; j < o.k; ++j)
+			if (where[v[j]] < 0 && c < 0) c = j; // one value may stay in memory
+		for (int j = 0; j < o.k; ++j)
+			if (j != c) ensure(v[j]);
+		for (int j = 0; j < o.k; ++j) r[j] = where[v[j]], s[j] = mem[v[j]];
+		reads(o, next);
+		if (o.k == 2) c = c < 0 ? 0 : c, b = 1 - c, d = take();
+		else
+		{
+			for (int j = 0; j < 3; ++j)
+				if (j != c && died[j]) a = j;
+			if (a >= 0) d = r[a];
+			else
+			{
+				a = c == 0;
+				pin(r[0]), pin(r[1]), pin(r[2]);
+				d = take();
+				if (asm_out) why = "a copy of " + cur->name[v[a]] + ", which the next instruction overwrites";
+				copy(d, r[a]);
+			}
+			if (c < 0) c = a == 0;
+			b = 3 - a - c;
+		}
+		int imm = 0;
+		for (int i = 0; i < 8; ++i)
+			imm |= ((o.tt >> (((i & 1) << c) | ((i >> 1 & 1) << b) | (o.k == 3 ? (i >> 2) << a : 0))) & 1) << i;
+		why = says;
+		evex(3, 0x25, d, r[b], r[c], s[c], imm);
+		made(d, o.out, out_next);
+	}
+#else
+	int phys(int r) const { return r < 8 ? r : r + 8; } // v0-v7 and v16-v31
+	void word(uint32_t w)
+	{
+		for (int k = 0; k < 4; ++k) code.push_back(w >> (8 * k));
+	}
+	std::string V(int r) const { return fmt("v%d.16b", phys(r)); }
+	void op3(uint32_t base, int d, int n, int m, int a = 0)
+	{
+		word(base | phys(m) << 16 | phys(a) << 10 | phys(n) << 5 | phys(d));
+		if (!asm_out) return;
+		const char *const name = base == 0x4E201C00 ? "and" : base == 0x4EA01C00 ? "orr" : base == 0x6E201C00 ? "eor" : base == 0x4E601C00 ? "bic"
+								 : base == 0x4EE01C00 ? "orn" : base == 0xCE000000 ? "eor3" : base == 0xCE200000 ? "bcax" : base == 0x6E601C00 ? "bsl"
+								 : base == 0x6EA01C00 ? "bit" : "bif";
+		listed(code.size() - 4, fmt("%-5s ", name) + V(d) + ", " + V(n) + ", " + V(m) + (base >> 24 == 0xCE ? ", " + V(a) : ""));
+	}
+	// ldr or str q, [x0, #16 * slot]; past 4095 slots through x1
+	void slot_op(uint32_t base, int r, int slot)
+	{
+		++moves;
+		if (slot >= 4096)
+		{
+			word(0x91400001 | (slot >> 8) << 10); // add x1, x0, #(slot / 256), lsl #12
+			if (asm_out)
+			{
+				const std::string keep = why;
+				why = "x1: the address of slot " + std::to_string(slot & ~255);
+				listed(code.size() - 4, fmt("add   x1, x0, #%d, lsl #12", slot >> 8));
+				why = keep;
+			}
+		}
+		word(base | (slot >= 4096 ? slot & 255 : slot) << 10 | (slot >= 4096) << 5 | phys(r));
+		if (asm_out)
+			listed(code.size() - 4, fmt("%-5s q%d, [x%d, #%d]", base == 0x3DC00000 ? "ldr" : "str", phys(r), slot >= 4096, 16 * (slot >= 4096 ? slot & 255 : slot)));
+	}
+	void load(int r, int slot) { slot_op(0x3DC00000, r, slot); }
+	void store(int r, int slot) { slot_op(0x3D800000, r, slot); }
+	void copy(int d, int s) { ++moves, op3(0x4EA01C00, d, s, s); } // orr
+	void invert(int d, int s, int)                                // not
+	{
+		word(0x6E205800 | phys(s) << 5 | phys(d));
+		if (asm_out) listed(code.size() - 4, "not   " + V(d) + ", " + V(s));
+	}
+	void all_ones(int r) // eor, not: the note of the listing belongs to the second
+	{
+		std::string then;
+		std::swap(then, why);
+		if (asm_out) why = "0";
+		op3(0x6E201C00, r, r, r);
+		why = then;
+		invert(r, r, 0);
+	}
+	void finish()                                                      // ret
+	{
+		word(0xD65F03C0);
+		if (asm_out) listed(code.size() - 4, "ret");
+	}
+
+	void gate(const Op &o, const int *next, int out_next)
+	{
+		int r[3] = {};
+		bool died[3];
+		for (int j = 0; j < o.k; ++j) r[j] = ensure(o.in[j]), died[j] = next[j] == DEAD;
+		reads(o, next);
+		int d;
+		if (o.kind != MUX) d = take();
+		why = says;
+		switch (o.kind)
+		{
+		case AND: op3(0x4E201C00, d, r[0], r[1]); break;
+		case OR: op3(0x4EA01C00, d, r[0], r[1]); break;        // orr
+		case XOR: op3(0x6E201C00, d, r[0], r[1]); break;       // eor
+		case ANDN: op3(0x4E601C00, d, r[1], r[0]); break;      // bic: q & ~p
+		case ORN: op3(0x4EE01C00, d, r[0], r[1]); break;       // orn: p | ~q
+		case XOR3: op3(0xCE000000, d, r[0], r[1], r[2]); break; // eor3
+		case BCAX: op3(0xCE200000, d, r[0], r[1], r[2]); break; // bcax: p ^ (q & ~r)
+		default:
+			// p ? q : r overwrites one of the three: bsl the selector, bit
+			// the value taken when it is 0, bif the one taken when it is 1
+			if (died[0]) op3(0x6E601C00, d = r[0], r[1], r[2]);
+			else if (died[2]) op3(0x6EA01C00, d = r[2], r[1], r[0]);
+			else if (died[1]) op3(0x6EE01C00, d = r[1], r[2], r[0]);
+			else
+			{
+				pin(r[0]), pin(r[1]), pin(r[2]);
+				d = take();
+				if (asm_out) why = "a copy of " + cur->name[o.in[0]] + ", which the next instruction overwrites";
+				copy(d, r[0]);
+				why = says;
+				op3(0x6E601C00, d, r[1], r[2]);
+			}
+		}
+		made(d, o.out, out_next);
+	}
+#endif
+
+	void pin(int r)
+	{
+		if (r >= 0) pinned |= 1u << r;
+	}
+	// a register: a free one, else the one whose value is read furthest
+	// ahead (one that is in memory already, between equals), stored first.
+	// An output is stored to its own slot, where it has to go in any case;
+	// any other value to a spill slot.
+	int take()
+	{
+		int b = -1;
+		for (int r = 0; r < tg.regs; ++r)
+		{
+			if (pinned >> r & 1) continue;
+			if (reg[r].val < 0) return r;
+			if (b < 0 || reg[r].next > reg[b].next || (reg[r].next == reg[b].next && reg[b].dirty && !reg[r].dirty)) b = r;
+		}
+		const int v = reg[b].val;
+		if (reg[b].dirty)
+		{
+			const int k = home[v];
+			if (k >= 0) mem[v] = (*to)[k];
+			else if (free_slots.empty()) mem[v] = slots++;
+			else mem[v] = free_slots.back(), free_slots.pop_back();
+			if (asm_out)
+				why = k >= 0 ? "store " + cur->name[v] + " in slot " + std::to_string(mem[v]) + ": " + cur->out_is[k] + ", now that its register is needed"
+							 : "keep " + cur->name[v] + " in slot " + std::to_string(mem[v]) + ": its register is needed";
+			store(b, mem[v]);
+		}
+		where[v] = -1;
+		reg[b] = Reg();
+		return b;
+	}
+	// the register of a value, loaded if it is in memory
+	int ensure(int v)
+	{
+		if (where[v] < 0)
+		{
+			const int r = take();
+			if (asm_out) why = "load " + cur->name[v] + " (slot " + std::to_string(mem[v]) + ")";
+			load(r, mem[v]);
+			reg[r] = {v, DEAD, false};
+			where[v] = r;
+		}
+		pin(where[v]);
+		return where[v];
+	}
+	// the instruction's reads are placed: a value read for the last time
+	// gives up its register and its slot, which the output may take
+	void reads(const Op &o, const int *next)
+	{
+		for (int j = 0; j < o.k; ++j)
+		{
+			const int v = o.in[j];
+			if (next[j] != DEAD)
+			{
+				if (where[v] >= 0) reg[where[v]].next = next[j];
+				continue;
+			}
+			if (where[v] >= 0) reg[where[v]] = Reg(), where[v] = -1;
+			if (v >= fixed && mem[v] >= 0) dying.push_back(mem[v]), mem[v] = -1;
+		}
+		pinned = 0;
+	}
+	void made(int d, int out, int next)
+	{
+		++gates;
+		reg[d] = {out, next, true};
+		where[out] = d;
+		free_slots.insert(free_slots.end(), dying.begin(), dying.end());
+		dying.clear();
+		pinned = 0;
+	}
+
+	// One fragment of the code, void code(uint64_t *V): the instructions of m,
+	// its values below m.n read from the slots in_slot, its outputs stored to
+	// the slots out_slot. What it spills goes to the slots from spill on:
+	// every fragment may use those, as nothing stays there between two calls.
+	// An output that loses its register goes to its own slot instead.
+	// Returns where the fragment starts.
+	size_t generate(const Mapped &m, const std::vector<int> &in_slot, const std::vector<int> &out_slot, int spill)
+	{
+#if defined(__x86_64__)
+		const size_t gap = code.size();
+		while (code.size() % 16) code.push_back(0xCC);
+		if (asm_out && code.size() > gap) why = "the next group starts at a multiple of 16", listed(gap, ".p2align 4, 0xcc");
+#endif
+		if (asm_out) fputs(head.c_str(), asm_out);
+		cur = &m;
+		const size_t start = code.size();
+		const int values = m.n + m.ops.size();
+		for (Reg &x : reg) x = Reg();
+		free_slots.clear(), dying.clear(), pinned = 0;
+		// the next read of each instruction's output and of each value it reads
+		std::vector<int> nxt(values, DEAD), out_next(m.ops.size());
+		std::vector<std::array<int, 3>> in_next(m.ops.size());
+		for (auto &o : m.outs)
+			if (o.val >= 0) nxt[o.val] = END;
+		for (size_t i = m.ops.size(); i-- > 0;)
+		{
+			out_next[i] = nxt[m.ops[i].out];
+			for (int j = 0; j < m.ops[i].k; ++j) in_next[i][j] = nxt[m.ops[i].in[j]], nxt[m.ops[i].in[j]] = i;
+		}
+		where.assign(values, -1);
+		mem.assign(values, -1);
+		for (int v = 0; v < m.n; ++v) mem[v] = in_slot[v];
+		// a value that is an output as it is held: the first such output
+		home.assign(values, -1), to = &out_slot;
+		for (size_t k = m.outs.size(); k-- > 0;)
+			if (m.outs[k].val >= m.n && !m.outs[k].inv) home[m.outs[k].val] = (int)k;
+		fixed = m.n, slots = spill;
+		for (size_t i = 0; i < m.ops.size(); ++i)
+		{
+			const Op &o = m.ops[i];
+			for (int j = 0; j < o.k; ++j) pin(where[o.in[j]]);
+			if (asm_out)
+			{
+				const std::string nm[3] = {m.name[o.in[0]], o.k > 1 ? m.name[o.in[1]] : "", o.k > 2 ? m.name[o.in[2]] : ""};
+				says = m.name[o.out] + " = " + formula(o.kind == TERN ? o.tt : kind_tt(o.kind, X[0], X[1], X[2]), o.k, nm);
+				says.resize(std::max<size_t>(says.size(), 31), ' ');
+				says += " " + m.gates[i];
+			}
+			gate(o, in_next[i].data(), out_next[i]);
+		}
+		// the outputs, put right where they are in inverted form. Slots of
+		// constant 0 are never written: the memory starts as zeros.
+		const int t = take();
+		pin(t);
+		int ones = -1;
+		if (tg.words == 4 && std::any_of(m.outs.begin(), m.outs.end(), [](const Output &o) { return o.val >= 0 && o.inv; }))
+		{
+			ones = take(), pin(ones);
+			if (asm_out) why = "all ones: the xor with it inverts";
+			all_ones(ones);
+		}
+		for (size_t k = 0; k < m.outs.size(); ++k)
+		{
+			const Output &o = m.outs[k];
+			int r = t;
+			if (o.val < 0 && !o.inv) continue;
+			if (o.val >= 0 && !o.inv && mem[o.val] == out_slot[k]) continue; // stored when its register was needed
+			const std::string nm = !asm_out ? "" : o.val < 0 ? "1" : m.name[o.val];
+			if (asm_out) why = o.val < 0 ? "1" : "load " + nm + " (slot " + std::to_string(mem[o.val]) + ")";
+			if (o.val < 0) all_ones(t);
+			else if (where[o.val] >= 0) r = where[o.val];
+			else load(t, mem[o.val]);
+			if (asm_out) why = flip(nm) + ": " + nm + " inverted";
+			if (o.val >= 0 && o.inv) invert(t, r, ones), r = t;
+			if (asm_out) why = "store " + (o.val >= 0 && o.inv ? flip(nm) : nm) + " in slot " + std::to_string(out_slot[k]) + ": " + m.out_is[k];
+			store(r, out_slot[k]);
+		}
+		finish();
+		most = std::max(most, slots);
+		return start;
+	}
+
+	// the fragments made executable: each is called at its start
+	typedef void (*Code)(uint64_t *);
+	uint8_t *seal()
+	{
+		void *p;
+#if defined(__APPLE__) && defined(__aarch64__)
+		// Apple silicon: one mapping, writable or executable per thread
+		p = mmap(nullptr, code.size(), PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
+		if (p == MAP_FAILED) die("no executable memory");
+		pthread_jit_write_protect_np(0);
+		std::memcpy(p, code.data(), code.size());
+		pthread_jit_write_protect_np(1);
+		sys_icache_invalidate(p, code.size());
+#else
+		p = mmap(nullptr, code.size(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (p == MAP_FAILED) die("no executable memory");
+		std::memcpy(p, code.data(), code.size());
+		if (mprotect(p, code.size(), PROT_READ | PROT_EXEC)) die("no executable memory");
+		__builtin___clear_cache((char *)p, (char *)p + code.size());
+#endif
+		return (uint8_t *)p;
+	}
+};
+
+// an unsigned integer of any size: the sums of |e| and e^2 pass 128 bits on wide outputs
+struct Big
+{
+	std::vector<uint64_t> w; // least significant first
+	// += x * 2^shift
+	void add(uint64_t x, int shift)
+	{
+		u128 c = (u128)x << (shift % 64);
+		for (size_t i = shift / 64; c; ++i)
+		{
+			if (i >= w.size()) w.resize(i + 1, 0);
+			c += w[i];
+			w[i] = (uint64_t)c;
+			c >>= 64;
+		}
+	}
+	Big shl(int s) const
+	{
+		Big r;
+		for (size_t i = 0; i < w.size(); ++i) r.add(w[i], 64 * i + s);
+		return r;
+	}
+	double value() const
+	{
+		double d = 0;
+		for (size_t i = w.size(); i-- > 0;) d = d * 18446744073709551616.0 + (double)w[i];
+		return d;
+	}
+	std::string str() const
+	{
+		std::vector<uint64_t> q = w;
+		std::string d;
+		while (!q.empty() && !q.back()) q.pop_back();
+		while (!q.empty())
+		{
+			u128 r = 0;
+			for (size_t i = q.size(); i-- > 0;)
+			{
+				const u128 cur = r << 64 | q[i];
+				q[i] = (uint64_t)(cur / 10000000000000000000ull), r = cur % 10000000000000000000ull;
+			}
+			while (!q.empty() && !q.back()) q.pop_back();
+			std::string part = std::to_string((uint64_t)r);
+			if (!q.empty()) part.insert(0, 19 - part.size(), '0');
+			d.insert(0, part);
+		}
+		return d.empty() ? "0" : d;
+	}
+};
+
+// What the plan counts, in instructions: the call of a fragment; the copy of
+// one register to or from a table that stays in the cache, and one that does
+// not; the first write of a byte of a table; the least a table must save.
+#ifndef PLAN_COSTS
+#define PLAN_COSTS 16, 3, 24, 1.0, 8
+#endif
+static const double plan_costs[5] = {PLAN_COSTS};
+static const double CALL = plan_costs[0], COPY = plan_costs[1], COPY_FAR = plan_costs[2], TOUCH = plan_costs[3], LEAST = plan_costs[4];
+static const double NEAR_BYTES = 1 << 20;
+
+// the bits of x that mask selects, packed
+static inline uint64_t gather(uint64_t x, uint64_t mask)
+{
+#if defined(__BMI2__)
+	return _pext_u64(x, mask);
+#else
+	uint64_t y = 0;
+	for (int k = 0; mask; mask &= mask - 1, ++k) y |= (x >> __builtin_ctzll(mask) & 1) << k;
+	return y;
+#endif
+}
+
+// Instructions that run together. A group runs on the blocks whose number
+// changed in bit `level` or a higher one. One with a table runs only the
+// first time the bits of its mask take a value, and keeps what it leaves in
+// memory; on the other blocks that is copied back from the table.
+struct Group
+{
+	int level = 0;
+	uint64_t mask = 0;         // with a table: the bits of the block number its values depend on
+	std::vector<int> ops, err; // its instructions, in order, and the error bits it stores
+	int slot = 0, width = 0;   // what it leaves for the others: slots slot .. slot + width - 1
+	size_t entry = 0;
+	Jit::Code code = nullptr;
+	uint64_t *table = nullptr; // width registers for each value of the masked bits
+};
+
+struct Plan
+{
+	int no = 0;                          // inputs that are bits of the block number
+	std::vector<int> inside, at;         // the inputs that vary inside a register; the input at each bit of the block number
+	std::vector<Group> groups;           // in the order they run
+	std::vector<std::vector<int>> steps; // steps[c]: the groups to run when c is the highest bit that changed
+	std::vector<int> eslot;              // the slot of each error bit
+	int slots = 0, tables = 0;
+	double table_bytes = 0, share = 1; // share: instructions run a block, of all of them, as the plan counts
+	std::vector<std::string> notes;    // the plan in words, when asked for
+};
+
+// What is computed when. A block is one register of assignments: the inputs
+// in `inside` take every value inside it, the others are the bits of the
+// block's number, which counts up. A value changes only when an input it
+// depends on does, so:
+//  - The inputs inside a register are the first ones of the file. Which
+//    inputs share a register decides how much work the error takes (a
+//    register without an error is skipped), so the registers stay what they
+//    were and only their order changes.
+//  - Bit 0 of the number, which changes every block, goes to the input that
+//    reaches the fewest instructions, bit 1 to the one that reaches the fewest
+//    more, and so on.
+//  - An instruction's level is the lowest bit it depends on. Those of a level
+//    are one fragment of code, run when that bit or a higher one changed: once
+//    in 2^level blocks. A level with few instructions joins the next lower.
+//  - Where the inputs of some instructions are not the highest bits, their
+//    values come back many times. Those whose bits lie in a mask M get a
+//    table of 2^|M| entries, picked while one saves more than it costs and
+//    the tables fit in `budget` bytes: the candidates are the instructions'
+//    own masks, the best one first.
+// The fragments are generated into jit, the groups in the order they must run:
+// what depends on no bit (once), the tables as they were picked (a later one
+// may read an earlier one, never the reverse), the levels from the highest.
+// Without the cache, every instruction is of level 0 and there is no table.
+static Plan plan(const Mapped &mp, const Target &tg, Jit &jit, bool cache, double budget, int show)
+{
+	Plan P;
+	const int n = mp.n, G = mp.ops.size(), K = mp.outs.size();
+	const int no = P.no = std::max(0, n - (6 + __builtin_ctz(tg.words)));
+	const double reg_bytes = 8.0 * tg.words;
+
+	// the inputs each value depends on, and the order of the inputs
+	std::vector<uint64_t> sup(n + G, 0);
+	for (int v = 0; v < n; ++v) sup[v] = 1ull << v;
+	for (int i = 0; i < G; ++i)
+		for (int j = 0; j < mp.ops[i].k; ++j) sup[n + i] |= sup[mp.ops[i].in[j]];
+	std::vector<int> bit(n, -1);
+	{
+		std::vector<char> reached(G, 0);
+		uint64_t placed = 0;
+		for (int p = 0; p < no; ++p)
+		{
+			std::vector<int> more(n, 0);
+			for (int i = 0; i < G; ++i)
+				if (!reached[i])
+					for (uint64_t x = sup[n + i] & ~placed; x; x &= x - 1) ++more[__builtin_ctzll(x)];
+			int best = -1;
+			for (int v = n - no; v < n; ++v)
+				if (!(placed >> v & 1) && (best < 0 || more[v] < more[best])) best = v;
+			bit[best] = p, placed |= 1ull << best, P.at.push_back(best);
+			for (int i = 0; i < G; ++i)
+				if (sup[n + i] >> best & 1) reached[i] = 1;
+		}
+		for (int v = 0; v < n; ++v)
+			if (bit[v] < 0) P.inside.push_back(v);
+	}
+
+	// the bits of the block number each value depends on; for an
+	// instruction, those of the instructions that read it too
+	std::vector<uint64_t> pm(n + G, 0), readers(G, 0);
+	std::vector<int> errs(G, 0);
+	for (int v = 0; v < n; ++v)
+		if (bit[v] >= 0) pm[v] = 1ull << bit[v];
+	for (int i = 0; i < G; ++i)
+		for (int j = 0; j < mp.ops[i].k; ++j) pm[n + i] |= pm[mp.ops[i].in[j]];
+	for (int i = 0; i < G; ++i)
+		for (int j = 0; j < mp.ops[i].k; ++j)
+			if (mp.ops[i].in[j] >= n) readers[mp.ops[i].in[j] - n] |= pm[n + i];
+	for (const Output &o : mp.outs)
+		if (o.val >= n) ++errs[o.val - n];
+	if (!cache)
+		for (int i = 0; i < G; ++i) pm[n + i] |= 1;
+	auto level = [&](uint64_t m) { return m ? __builtin_ctzll(m) : no; };
+
+	// the tables
+	std::vector<int> table_of(G, -1);
+	std::vector<uint64_t> masks;
+	if (cache && budget > 0 && no > 1)
+	{
+		struct Worth
+		{
+			double gain, bytes;
+		};
+		// a table for the mask M: it takes the instructions within M that no
+		// table has yet, and keeps those read from outside M
+		auto worth = [&](uint64_t M) {
+			double saved = 0;
+			int ops = 0, width = 0;
+			for (int i = 0; i < G; ++i)
+			{
+				const uint64_t x = pm[n + i];
+				if (table_of[i] >= 0 || !x || (x & ~M)) continue;
+				saved += std::ldexp(1.0, -__builtin_ctzll(x)), ++ops, width += ((readers[i] & ~M) != 0) + errs[i];
+			}
+			const int bits = __builtin_popcountll(M);
+			const double bytes = std::ldexp(width * reg_bytes, bits);
+			const double a_run = CALL + width * (bytes <= NEAR_BYTES ? COPY : COPY_FAR);
+			return Worth{saved - std::ldexp((double)ops, bits - no) - std::ldexp(a_run, -__builtin_ctzll(M)) - std::ldexp(bytes * TOUCH, -no), bytes};
+		};
+		std::map<uint64_t, double> own; // each mask, and what its own instructions cost now
+		for (int i = 0; i < G; ++i)
+		{
+			const uint64_t x = pm[n + i];
+			if (x && __builtin_popcountll(x) < no && std::ldexp(reg_bytes, __builtin_popcountll(x)) <= budget) own[x] += std::ldexp(1.0, -__builtin_ctzll(x));
+		}
+		std::vector<std::pair<double, uint64_t>> cand;
+		for (auto &c : own) cand.push_back({c.second, c.first});
+		// many masks on many instructions: the heaviest masks only
+		const size_t most = std::max<size_t>(64, 3e8 / std::max(1, G));
+		if (cand.size() > most) std::partial_sort(cand.begin(), cand.begin() + most, cand.end(), std::greater<>()), cand.resize(most);
+		std::priority_queue<std::pair<double, uint64_t>> best;
+		for (auto &c : cand) best.push({worth(c.second).gain, c.second});
+		double left = budget;
+		while (!best.empty() && masks.size() < 64)
+		{
+			const uint64_t M = best.top().second;
+			if (best.top().first < LEAST) break;
+			best.pop();
+			// what it is worth now that others were picked
+			const Worth w = worth(M);
+			if (w.bytes > left || w.gain < LEAST) continue;
+			if (!best.empty() && w.gain < best.top().first)
+			{
+				best.push({w.gain, M});
+				continue;
+			}
+			for (int i = 0; i < G; ++i)
+				if (table_of[i] < 0 && pm[n + i] && !(pm[n + i] & ~M)) table_of[i] = masks.size();
+			masks.push_back(M), left -= w.bytes;
+		}
+	}
+
+	// the levels: instructions without a table, and the error bits that are
+	// an input or a constant
+	std::vector<std::vector<int>> at_level(no + 1), err_level(no + 1);
+	std::vector<Group> tables(masks.size());
+	for (size_t t = 0; t < masks.size(); ++t) tables[t].mask = masks[t], tables[t].level = level(masks[t]);
+	for (int i = 0; i < G; ++i)
+		if (table_of[i] >= 0) tables[table_of[i]].ops.push_back(i);
+		else at_level[level(pm[n + i])].push_back(i);
+	for (int k = 0; k < K; ++k)
+	{
+		const int v = mp.outs[k].val;
+		if (v >= n && table_of[v - n] >= 0) tables[table_of[v - n]].err.push_back(k);
+		else err_level[v < 0 ? no : level(pm[v])].push_back(k);
+	}
+	for (int L = no - 1; L > 0; --L)
+		if (at_level[L].size() < CALL)
+		{
+			at_level[L - 1].insert(at_level[L - 1].end(), at_level[L].begin(), at_level[L].end());
+			err_level[L - 1].insert(err_level[L - 1].end(), err_level[L].begin(), err_level[L].end());
+			at_level[L].clear(), err_level[L].clear();
+			std::sort(at_level[L - 1].begin(), at_level[L - 1].end());
+		}
+	auto add_level = [&](int L) {
+		if (at_level[L].empty() && err_level[L].empty()) return;
+		Group g;
+		g.level = L, g.ops.swap(at_level[L]), g.err.swap(err_level[L]);
+		P.groups.push_back(std::move(g));
+	};
+	add_level(no);
+	for (Group &g : tables) P.groups.push_back(std::move(g));
+	for (int L = no - 1; L >= 0; --L) add_level(L);
+
+	// the slots: a value read by another group, and each error bit
+	std::vector<int> group_of(G, -1), kept(G, -1);
+	std::vector<char> shared(G, 0);
+	for (size_t gi = 0; gi < P.groups.size(); ++gi)
+		for (int i : P.groups[gi].ops) group_of[i] = gi;
+	for (int i = 0; i < G; ++i)
+		for (int j = 0; j < mp.ops[i].k; ++j)
+			if (mp.ops[i].in[j] >= n && group_of[mp.ops[i].in[j] - n] != group_of[i]) shared[mp.ops[i].in[j] - n] = 1;
+	int next = n;
+	P.eslot.assign(K, -1);
+	double run = 0;
+	for (Group &g : P.groups)
+	{
+		g.slot = next;
+		for (int i : g.ops)
+			if (shared[i]) kept[i] = next++;
+		for (int k : g.err) P.eslot[k] = next++;
+		g.width = next - g.slot;
+		if (g.mask)
+		{
+			const int bits = __builtin_popcountll(g.mask);
+			const double bytes = std::ldexp(g.width * reg_bytes, bits);
+			g.table = (uint64_t *)std::malloc((size_t)bytes);
+			if (!g.table) die("no memory for a table");
+			++P.tables, P.table_bytes += bytes;
+			run += std::ldexp((double)g.ops.size(), bits - no) + std::ldexp(CALL + g.width * COPY, -g.level);
+		}
+		else if (g.level < no) run += std::ldexp(g.ops.size() + CALL, -g.level);
+	}
+	P.share = G ? run / G : 0;
+
+	// when a group runs, in words
+	auto when = [&](const Group &g) {
+		const std::string often = g.level ? fmt("one block in %llu", 1ull << g.level) : "every block";
+		if (g.mask) return fmt("table of %llu entries on bits 0x%llx, in ", 1ull << __builtin_popcountll(g.mask), (unsigned long long)g.mask) + often;
+		return g.level == no ? fmt("level %d, in the first block only", g.level) : fmt("level %d, in ", g.level) + often;
+	};
+	// the listing: the slots that the groups are given and those they leave
+	if (asm_out)
+	{
+		fprintf(asm_out, "%s A group is a function void group<g>(uint64_t *V). V, in %s, is the memory of\n%s the values, %d bytes a slot. Before the groups run, sim fills the inputs:\n",
+				remark, values_reg, remark, 8 * tg.words);
+		for (size_t i = 0; i < P.inside.size(); ++i)
+			fprintf(asm_out, "%s   slot %-5d %-15s bit %zu of an assignment's place in the register\n", remark, P.inside[i], mp.name[P.inside[i]].c_str(), i);
+		for (int p = 0; p < no; ++p)
+			fprintf(asm_out, "%s   slot %-5d %-15s bit %d of the block number\n", remark, P.at[p], mp.name[P.at[p]].c_str(), p);
+		fprintf(asm_out, "%s After them it reads the bits of the error, the last one the sign:\n", remark);
+		for (int k = 0; k < K; ++k)
+		{
+			const Output &o = mp.outs[k];
+			const std::string s = o.val < 0 ? (o.inv ? "1" : "0, never written: the memory starts as zeros") : o.inv ? flip(mp.name[o.val]) : mp.name[o.val];
+			fprintf(asm_out, "%s   slot %-5d error bit %d = %s\n", remark, P.eslot[k], k, s.c_str());
+		}
+		fprintf(asm_out, "\t.text\n");
+	}
+
+	// the plan in words: x<i> is input i of the circuit, v<i> the value of instruction i
+	if (show)
+	{
+		auto inputs = [&](const std::vector<int> &xs) {
+			std::string s;
+			for (int v : xs) s += " " + std::to_string(mp.in[v]);
+			return s;
+		};
+		P.notes.push_back("plan: inputs inside a register:" + inputs(P.inside));
+		if (no) P.notes.push_back("plan: inputs at bits 0 to " + std::to_string(no - 1) + " of the block number:" + inputs(P.at));
+		std::vector<int> by(no + 1, 0);
+		for (int i = 0; i < G; ++i) ++by[level(pm[n + i])];
+		std::string s = "plan: instructions at levels 0 to " + std::to_string(no) + ":";
+		for (int c : by) s += " " + std::to_string(c);
+		P.notes.push_back(s);
+		for (size_t gi = 0; gi < P.groups.size(); ++gi)
+		{
+			const Group &g = P.groups[gi];
+			char line[256];
+			snprintf(line, sizeof line, "plan: group %zu: %s: instructions %zu, values kept %d, error bits %zu", gi, when(g).c_str(), g.ops.size(),
+					 g.width - (int)g.err.size(), g.err.size());
+			P.notes.push_back(line);
+		}
+	}
+	if (show > 1)
+	{
+		static const char *const names[] = {"", "and", "or", "xor", "andn", "orn", "xor3", "bcax", "mux", "tern"};
+		auto name = [&](int v) { return v < n ? "x" + std::to_string(mp.in[v]) : "v" + std::to_string(v - n); };
+		for (int i = 0; i < G; ++i)
+		{
+			const Op &o = mp.ops[i];
+			std::string s = "plan: v" + std::to_string(i) + " = " + names[o.kind] + "(";
+			for (int j = 0; j < o.k; ++j) s += (j ? ", " : "") + name(o.in[j]);
+			s += "): bits";
+			for (uint64_t x = pm[n + i]; x; x &= x - 1) s += " " + std::to_string(__builtin_ctzll(x));
+			if (!pm[n + i]) s += " -";
+			P.notes.push_back(s + ", level " + std::to_string(level(pm[n + i])) + ", group " + std::to_string(group_of[i]));
+		}
+		std::string s = "plan: error bits 0 to " + std::to_string(K - 1) + ":";
+		for (const Output &o : mp.outs) s += o.val < 0 ? (o.inv ? " 1" : " 0") : std::string(o.inv ? " ~" : " ") + name(o.val);
+		P.notes.push_back(s);
+	}
+
+	// the code of each group: its instructions on its own values, what it
+	// reads from memory first
+	std::vector<int> local(n + G, -1), seen(n + G, -1);
+	for (size_t gi = 0; gi < P.groups.size(); ++gi)
+	{
+		Group &g = P.groups[gi];
+		Mapped f;
+		std::vector<int> in_slot, out_slot;
+		auto read = [&](int v) {
+			if (v < 0 || (v >= n && group_of[v - n] == (int)gi) || seen[v] == (int)gi) return;
+			seen[v] = gi, local[v] = f.n++, in_slot.push_back(v < n ? v : kept[v - n]);
+			if (asm_out) f.name.push_back(mp.name[v]);
+		};
+		for (int i : g.ops)
+			for (int j = 0; j < mp.ops[i].k; ++j) read(mp.ops[i].in[j]);
+		for (int k : g.err) read(mp.outs[k].val);
+		for (size_t x = 0; x < g.ops.size(); ++x) local[n + g.ops[x]] = f.n + x;
+		for (int i : g.ops)
+		{
+			Op o = mp.ops[i];
+			o.out = local[n + i];
+			for (int j = 0; j < o.k; ++j) o.in[j] = local[o.in[j]];
+			f.ops.push_back(o);
+			if (asm_out) f.name.push_back(mp.name[n + i]), f.gates.push_back(mp.gates[i]);
+			if (!shared[i]) continue;
+			f.outs.push_back({o.out, false}), out_slot.push_back(kept[i]);
+			if (asm_out) f.out_is.push_back("for the other groups");
+		}
+		for (int k : g.err)
+		{
+			const Output &o = mp.outs[k];
+			f.outs.push_back({o.val < 0 ? -1 : local[o.val], o.inv}), out_slot.push_back(P.eslot[k]);
+			if (asm_out) f.out_is.push_back("error bit " + std::to_string(k));
+		}
+		if (asm_out)
+			jit.head = fmt("\n%s group %zu: %s: %zu instructions for the gates\n\t.globl group%zu\ngroup%zu:\n", remark, gi, when(g).c_str(), g.ops.size(), gi, gi);
+		g.entry = jit.generate(f, in_slot, out_slot, next);
+	}
+	P.slots = std::max(next, jit.most);
+	const uint8_t *base = jit.seal();
+	for (Group &g : P.groups) g.code = (Jit::Code)(base + g.entry);
+	P.steps.resize(no + 1);
+	for (int c = 0; c <= no; ++c)
+		for (size_t gi = 0; gi < P.groups.size(); ++gi)
+			if (P.groups[gi].level <= c) P.steps[c].push_back(gi);
+	return P;
+}
+
+int main(int argc, char **argv)
+{
+	std::vector<const char *> files;
+	const char *listing = nullptr;
+	for (int i = 1; i < argc; ++i)
+		if (!std::strcmp(argv[i], "--asm") && i + 1 < argc) listing = argv[++i];
+		else files.push_back(argv[i]);
+	if (files.empty() || files.size() > 2 || files[0][0] == '-')
+	{
+		std::cerr << "usage: sim [--asm <out.s>] <miter.cnf>\n       sim [--asm <out.s>] <miter.v> <gates.genlib>\n"
+					 "--asm also writes the code as an assembly file, each instruction with the gates of the file it stands for\n";
+		return 1;
+	}
+	if (listing && !(asm_out = fopen(listing, "w"))) die(std::string("cannot write ") + listing);
+	const auto t0 = std::chrono::steady_clock::now();
+	auto secs = [](auto from) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); };
+	const Miter m = read(files);
+	const Target tg = target();
+	const Mapped mp = map(m, tg);
+	if (asm_out)
+	{
+		const char *const c = remark;
+		fprintf(asm_out, "%s %s as %s instructions: the code that sim writes into memory and runs.\n%s\n", c, files[0], tg.name, c);
+		fprintf(asm_out, "%s After each instruction come its bytes, what it computes, and the gates of the\n", c);
+		fprintf(asm_out, "%s file that it stands for, as %s:<lines> <gate>. In what it computes,\n", c, m.file.c_str());
+		fprintf(asm_out, files.size() == 2 ? "%s   a name     is the net of that name in the netlist,\n" : "%s   x<k>       is variable k of the CNF,\n", c);
+		fprintf(asm_out, "%s   v<i>       is a value that no signal of the file names (the result of instruction i),\n", c);
+		fprintf(asm_out, "%s   ~ & | ^    are not, and, or and xor; s ? a : b is a where s is 1 and b where it is 0;\n", c);
+		fprintf(asm_out, "%s   maj        is the majority of three.\n", c);
+		fprintf(asm_out, "%s One instruction may stand for several gates, and one gate may take several\n", c);
+		fprintf(asm_out, "%s instructions. Where two gates have a part in common, it is counted with the first.\n%s\n", c, c);
+#if defined(__x86_64__)
+		fprintf(asm_out, "%s The operands are in the order of the GNU assembler, the destination last.\n", c);
+		fprintf(asm_out, "%s   vpandn a, b, d             d = ~b & a\n", c);
+		fprintf(asm_out, "%s   vpternlogq $t, c, b, a     a = bit 4a + 2b + c of t, for each bit of the register\n", c);
+		fprintf(asm_out, "%s   {disp8}                    the offset 0 as one byte, which is how sim writes it\n%s\n", c, c);
+#else
+		fprintf(asm_out, "%s The destination is the first operand.\n", c);
+		fprintf(asm_out, "%s   bic d, n, m       d = n & ~m            orn d, n, m       d = n | ~m\n", c);
+		fprintf(asm_out, "%s   bsl d, n, m       d = d ? n : m         eor3 d, n, m, a   d = n ^ m ^ a\n", c);
+		fprintf(asm_out, "%s   bit d, n, m       d = m ? n : d         bcax d, n, m, a   d = n ^ (m & ~a)\n", c);
+		fprintf(asm_out, "%s   bif d, n, m       d = m ? d : n\n%s\n", c, c);
+		if (tg.kinds.size() > 6) fprintf(asm_out, "\t.arch armv8.2-a+sha3\n");
+#endif
+	}
+	// inputs the error bits do not depend on are not enumerated: each doubles every count
+	const int n = mp.n, free_inputs = m.n_inputs - n, K = m.e.size();
+	const int W = tg.words, lane_bits = 6 + __builtin_ctz(W);
+	printf("inputs %d (%d enumerated), error bits %d, ANDs %d\n", m.n_inputs, n, K, mp.ands);
+	if (n > 40) die(std::to_string(n) + " inputs to enumerate: at most 40");
+	int threads = 1;
+	if (const char *s = std::getenv("SIM_THREADS")) threads = std::max(1, std::atoi(s));
+	// a table is filled in the order of the blocks, which only one thread keeps
+	double table_mb = threads > 1 ? 0 : 1024;
+	if (const char *s = std::getenv("SIM_CACHE_MB"))
+		if (threads == 1) table_mb = std::atof(s);
+	const char *on = std::getenv("SIM_CACHE");
+	const bool cache = !on || std::atoi(on);
+	Jit jit(tg);
+	const char *show = std::getenv("SIM_CACHE_PLAN");
+	const Plan P = plan(mp, tg, jit, cache, table_mb * 1048576.0, show ? std::atoi(show) : 0);
+	if (asm_out) fclose(asm_out), asm_out = nullptr;
+	const int no = P.no;
+	printf("%s: %zu instructions for the gates, %zu loads, stores and copies, %zu bytes of code, %d assignments at a time\n", tg.name, jit.gates,
+		   jit.moves, jit.code.size(), 64 * W);
+	if (!no) printf("one block holds every assignment: each instruction runs once; setup %.3f s\n", secs(t0));
+	else if (!cache) printf("cache off (SIM_CACHE=0): every instruction runs on every block; setup %.3f s\n", secs(t0));
+	else
+		printf("%zu groups, %d of them with tables (%.1f MB); %.0f%% of the instructions a block by the plan; setup %.3f s\n", P.groups.size(),
+			   P.tables, P.table_bytes / 1048576.0, 100 * P.share, secs(t0));
+	for (const std::string &s : P.notes) puts(s.c_str());
+
+	// fewer assignments than a register holds: the rest are not counted
+	uint64_t valid[8];
+	for (int w = 0; w < W; ++w)
+	{
+		const uint64_t first = 64ull * w, end = n < lane_bits ? 1ull << n : 64ull * W;
+		valid[w] = end <= first ? 0 : end - first >= 64 ? ~0ull : (1ull << (end - first)) - 1;
+	}
+	const uint64_t blocks = 1ull << no;
+	threads = (int)std::min<uint64_t>(threads, blocks);
+
+	// What one thread counts over its blocks. |e| bit-sliced: e is two's
+	// complement with the sign s at K - 1, and |e| = (e ^ s) + s. Bit k of |e|
+	// over the assignments is a[k]. The metrics need the ones of each a[k]
+	// (the sum of |e|) and of each pair a[i] & a[j] (the sum of e^2), and the
+	// largest |e| with its assignments. Each thread writes its own totals in
+	// every block, so no two of them may lie in one cache line.
+	struct alignas(64) Totals
+	{
+		std::vector<uint64_t> pair_ones, wce;
+		uint64_t nonzero = 0, wce_count = 0;
+		double t_gates = 0, t_all = 0;
+	};
+	// the blocks first to last - 1, on values that belong to the calling thread; the code is shared
+	auto run = [&](uint64_t first, uint64_t last, Totals &T) {
+		uint64_t *V = (uint64_t *)std::aligned_alloc(64, (size_t)P.slots * 64);
+		std::memset(V, 0, (size_t)P.slots * 64);
+		// the inputs inside a register: within a word for the first six, across
+		// the words of the register for the others
+		for (size_t i = 0; i < P.inside.size(); ++i)
+			for (int w = 0; w < W; ++w) V[P.inside[i] * W + w] = i < 6 ? X[i] : ((w >> (i - 6)) & 1 ? ~0ull : 0);
+		std::vector<const uint64_t *> E(K);
+		for (int k = 0; k < K; ++k) E[k] = V + (size_t)P.eslot[k] * W;
+		std::vector<uint64_t> a((size_t)K * W), big(K / 64 + 1);
+		std::vector<int> live;
+		T.pair_ones.assign((size_t)K * K, 0), T.wce.assign(K / 64 + 1, 0);
+		for (uint64_t blk = first; blk < last; ++blk)
+		{
+			// the bits of the block number that changed: 0 to top. The first
+			// block of a thread sets every input and runs every group
+			const int top = blk == first ? no : __builtin_ctzll(blk);
+			for (int q = 0; q <= top && q < no; ++q)
+				for (int w = 0; w < W; ++w) V[P.at[q] * W + w] = (blk >> q) & 1 ? ~0ull : 0;
+			const bool timed = (blk * 0x9E3779B97F4A7C15ull) >> 56 == 0; // the clock is read on one block in 256, whichever bits changed
+			std::chrono::steady_clock::time_point ta, tb;
+			if (timed) ta = std::chrono::steady_clock::now();
+			for (int gi : P.steps[top])
+			{
+				const Group &g = P.groups[gi];
+				if (!g.table)
+				{
+					g.code(V);
+					continue;
+				}
+				// a table belongs to a run of one thread, which meets the blocks in order
+				const size_t bytes = (size_t)g.width * W * 8;
+				uint64_t *out = V + (size_t)g.slot * W, *kept = g.table + gather(blk, g.mask) * g.width * W;
+				if (blk & ~g.mask) std::memcpy(out, kept, bytes); // these bits had this value before
+				else g.code(V), std::memcpy(kept, out, bytes);
+			}
+			if (timed) tb = std::chrono::steady_clock::now();
+
+			uint64_t any[8] = {}, some = 0;
+			for (int k = 0; k < K; ++k)
+				for (int w = 0; w < W; ++w) any[w] |= E[k][w];
+			for (int w = 0; w < W; ++w) any[w] &= valid[w], some |= any[w], T.nonzero += __builtin_popcountll(any[w]);
+			if (some)
+			{
+				// x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
+				uint64_t carry[8];
+				const uint64_t *sg = E[K - 1];
+				for (int w = 0; w < W; ++w) carry[w] = sg[w] & valid[w];
+				live.clear();
+				for (int k = 0; k < K; ++k)
+				{
+					uint64_t nz = 0;
+					for (int w = 0; w < W; ++w)
+					{
+						const uint64_t x = (E[k][w] ^ sg[w]) & valid[w];
+						nz |= a[k * W + w] = x ^ carry[w];
+						carry[w] &= x;
+					}
+					if (nz) live.push_back(k);
+				}
+				for (size_t i = 0; i < live.size(); ++i)
+					for (size_t j = i; j < live.size(); ++j)
+					{
+						uint64_t c = 0;
+						for (int w = 0; w < W; ++w) c += __builtin_popcountll(a[live[i] * W + w] & a[live[j] * W + w]);
+						T.pair_ones[live[i] * K + live[j]] += c;
+					}
+				// the largest |e| of the block, from its top bit down, and the assignments that have it
+				uint64_t most[8];
+				std::copy(any, any + W, most);
+				std::fill(big.begin(), big.end(), 0);
+				for (size_t i = live.size(); i-- > 0;)
+				{
+					uint64_t t[8], nz = 0;
+					for (int w = 0; w < W; ++w) nz |= t[w] = most[w] & a[live[i] * W + w];
+					if (nz) std::copy(t, t + W, most), big[live[i] / 64] |= 1ull << (live[i] % 64);
+				}
+				const bool more = std::lexicographical_compare(T.wce.rbegin(), T.wce.rend(), big.rbegin(), big.rend());
+				if (more) T.wce = big, T.wce_count = 0;
+				if (T.wce == big)
+					for (int w = 0; w < W; ++w) T.wce_count += __builtin_popcountll(most[w]);
+			}
+			if (timed)
+			{
+				T.t_gates += std::chrono::duration<double>(tb - ta).count();
+				T.t_all += secs(ta);
+			}
+		}
+		std::free(V);
+	};
+
+	// thread k of t takes the blocks from blocks * k / t up to blocks * (k + 1) / t
+	std::vector<Totals> totals(threads);
+	const auto t1 = std::chrono::steady_clock::now();
+	{
+		std::vector<std::thread> pool;
+		for (int k = 1; k < threads; ++k) pool.emplace_back(run, blocks * k / threads, blocks * (k + 1) / threads, std::ref(totals[k]));
+		run(0, blocks / threads, totals[0]);
+		for (std::thread &th : pool) th.join();
+	}
+	// the totals together: the counts add up, and the largest |e| keeps the count of the threads that reached it
+	std::vector<uint64_t> pair_ones((size_t)K * K, 0), wce(K / 64 + 1, 0);
+	uint64_t nonzero = 0, wce_count = 0;
+	double t_gates = 0, t_all = 0;
+	for (const Totals &T : totals)
+	{
+		nonzero += T.nonzero, t_gates += T.t_gates, t_all += T.t_all;
+		for (size_t i = 0; i < pair_ones.size(); ++i) pair_ones[i] += T.pair_ones[i];
+		if (std::lexicographical_compare(wce.rbegin(), wce.rend(), T.wce.rbegin(), T.wce.rend())) wce = T.wce, wce_count = 0;
+		if (wce == T.wce) wce_count += T.wce_count;
+	}
+	if (threads > 1) printf("simulated in %.3f s on %d threads, %.0f%% of it in the gates\n", secs(t1), threads, t_all > 0 ? 100 * t_gates / t_all : 0.0);
+	else printf("simulated in %.3f s, %.0f%% of it in the gates\n", secs(t1), t_all > 0 ? 100 * t_gates / t_all : 0.0);
+
+	Big sum_abs, sum_sq, worst, errors, at_worst;
+	for (int i = 0; i < K; ++i)
+		for (int j = i; j < K; ++j)
+		{
+			if (i == j) sum_abs.add(pair_ones[i * K + i], i);
+			sum_sq.add(pair_ones[i * K + j], i + j + (i != j)); // e^2 has each pair of bits twice
+		}
+	for (size_t i = 0; i < wce.size(); ++i) worst.add(wce[i], 64 * i);
+	errors.add(nonzero, 0), at_worst.add(wce_count, 0);
+	const double total = std::ldexp(1.0, n);
+	printf("wce %s  pwce %.10g  pe %.10g  mae %.10g  mse %.10g\n", worst.str().c_str(), wce_count / total, nonzero / total,
+		   sum_abs.value() / total, sum_sq.value() / total);
+	// the same as exact integers, over all the inputs
+	printf("counts: nonzero %s  sum_abs %s  sum_sq %s  wce_count %s\n", errors.shl(free_inputs).str().c_str(),
+		   sum_abs.shl(free_inputs).str().c_str(), sum_sq.shl(free_inputs).str().c_str(), at_worst.shl(free_inputs).str().c_str());
+	return 0;
+}

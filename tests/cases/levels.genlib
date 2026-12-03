@@ -1,0 +1,54 @@
+# The cells of a test case of sim, written by gen.py.
+GATE xor2 1 O=a^b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE aoi22 2.5 Y=(a b + c d)';
+GATE ao222 12 O=a*b+c*d+e*f;
+GATE nand3 0 Y=!(a*b*c);
+GATE nand2 1 Y=!(a*b);
+GATE maj3 0 O=a b + c (a + b);
+# maj3 has 3 pins
+GATE oai21 0 Y=((a|b) c)';
+GATE buf 1 Y=(a);
+GATE and2 2.5 O=a&b;
+GATE or3 0 O=a+b+c;
+GATE tie0 12 O=!CONST1;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# tie0 has 0 pins
+GATE nor3 12
+    Y = !(a+b+c) ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# nor3 has 3 pins
+GATE xor4 2.5 O=a^b^c^d;
+GATE nor2 0 Z=(a|b)';
+GATE mux4 1 O=s1'(s0' a + s0 b) + s1 (s0' c + s0 d);
+GATE mux2 2.5 O=!s a + s b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE andn2 12 O=a&b';
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE aoi21 12 Y=(a b + c)';
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE ao22 0 O=a b | c d;
+GATE oai22 2.5 Y=!((a+b)*(c+d));
+GATE xor3 0 O=a^b^c;
+# xor3 has 3 pins
+GATE mix6 1
+    O = ((a^b)*(c+d))^(e*!f) ;
+GATE tie1 1 O=CONST1;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# tie1 has 0 pins
+GATE xnor2 2.5 O=(a^b)';
+GATE or4 0 O=a+b+c+d;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE and3 12 O=a*b*c;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE muxb 2.5 Z=s*d[1]+!s*d[0];
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# muxb has 3 pins
+GATE inv 2.5 O=!a;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE and4 12 O=a*b*c*d;
+GATE or2 12 O=a+b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE orn2 0
+    O = a|b' ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2

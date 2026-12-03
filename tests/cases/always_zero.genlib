@@ -1,0 +1,7 @@
+# The cells of a test case of sim, written by gen.py.
+GATE andn2 0 O=a*!b;
+GATE xor2 2.5 O=a^b;
+GATE and2 1 O=a b;
+GATE or2 1
+    O = a|b ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2

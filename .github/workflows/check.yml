@@ -1,0 +1,75 @@
+# Builds sim and runs its checks on each push to main and each pull request.
+# "Run workflow" on the Actions page starts it by hand.
+name: check
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # variants: the unit tests on three more builds of sim.cc
+          # long: the miters of 2^32 assignments
+          - {name: 'Linux x86-64, GCC', os: ubuntu-latest, cxx: g++, variants: true, long: true}
+          - {name: 'Linux x86-64, Clang', os: ubuntu-latest, cxx: clang++, variants: true, long: false}
+          - {name: 'Linux AArch64, GCC', os: ubuntu-24.04-arm, cxx: g++, variants: true, long: true}
+          # a minute on macOS counts as ten, so this job stays short
+          - {name: 'macOS on Apple silicon, Clang', os: macos-latest, cxx: c++, variants: false, long: false}
+    env:
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build
+        run: make
+
+      - name: The target, on a full adder
+        run: ./sim examples/fa.cnf
+
+      - name: Examples (make check)
+        run: make check
+
+      # jit_min.c holds x86-64 instructions
+      - name: A just-in-time compiler for three gates (make jit)
+        if: runner.arch == 'X64'
+        run: make jit
+
+      - name: Unit tests (make test)
+        run: make test
+
+      - name: Unit tests on three more builds (make test-all)
+        if: matrix.variants
+        run: make test-all
+
+      # the bytes are compared where the assembler is GNU's, which is not so on macOS
+      - name: The assembly file of sim --asm (make listing)
+        run: make listing
+
+      - name: Random circuits against the reference (make fuzz)
+        run: make fuzz
+
+      - name: Miters of 2^32 assignments (make big)
+        if: matrix.long
+        run: make big
+
+      - name: A miter of 61 000 nodes (make log2)
+        if: matrix.long
+        run: SIM_THREADS=4 make log2

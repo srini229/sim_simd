@@ -1,0 +1,55 @@
+# The cells of a test case of sim, written by gen.py.
+GATE and3 1 O=a b c;
+GATE xor4 2.5 O=a^b^c^d;
+# xor4 has 4 pins
+GATE oai21 0 Y=!((a+b)*c);
+# oai21 has 3 pins
+GATE buf 1
+    Y = (a) ;
+GATE xor2 1 O=a^b;
+# xor2 has 2 pins
+GATE tie0 1 O=CONST0;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE mux2 0 O=s*b+!s*a;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE and4 1 O=(a b)(c d);
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# and4 has 4 pins
+GATE orn2 2.5 O=a+!b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE tie1 1 O=CONST1;
+GATE andn2 0
+    O = a*!b ;
+GATE or3 2.5 O=a+b+c;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE nor2 1
+    Z = (a|b)' ;
+GATE maj3 2.5
+    O = a b + c (a + b) ;
+GATE nand3 12
+    Y = a'+b'+c' ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE xor3 0 O=(a^b)^c;
+GATE inv 1 O=!a;
+GATE and2 0 O=a b;
+# and2 has 2 pins
+GATE mix6 2.5 O=((a^b)*(c+d))^(e*!f);
+GATE muxb 0 Z=s*d[1]+!s*d[0];
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE aoi21 0
+    Y = !(a*b+c) ;
+# aoi21 has 3 pins
+GATE xnor2 2.5 O=!(a^b);
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# xnor2 has 2 pins
+GATE ao22 2.5 O=a b | c d;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE mux4 0 O=!s1*!s0*a+!s1*s0*b+s1*!s0*c+s1*s0*d;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE or4 0
+    O = a+b+c+d ;
+GATE or2 12 O=a + b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE aoi22 12
+    Y = (a b + c d)' ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2

@@ -1,0 +1,7 @@
+c A clause reads variable 9, and the p line allows 3.
+c input_x 1 2
+c 3 e0
+p cnf 3 3
+-3 1 0
+-3 9 0
+3 -1 -9 0

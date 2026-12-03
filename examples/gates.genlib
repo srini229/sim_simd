@@ -1,0 +1,9 @@
+# The cells of the examples, in genlib form:
+#   GATE <name> <area> <output>=<expression>;
+# ! is not, * is and, + is or, ^ is xor.
+GATE inv  1 O=!a;
+GATE and2 1 O=a*b;
+GATE or2  1 O=a+b;
+GATE xor2 1 O=a^b;
+GATE xor3 1 O=a^b^c;
+GATE maj3 1 O=a*b+a*c+b*c;

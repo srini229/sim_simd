@@ -1,0 +1,14 @@
+# The cells of a test case of sim, written by gen.py.
+GATE xor3 12 O=(a^b)^c;
+# xor3 has 3 pins
+GATE inv 1 O=a';
+# inv has 1 pins
+GATE tie1 12 O=!CONST0;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE xor2 0
+    O = a^b ;
+# xor2 has 2 pins
+GATE and2 12 O=a b;
+# and2 has 2 pins
+GATE maj3 2.5 O=a b + c (a + b);
+GATE tie0 2.5 O=!CONST1;

@@ -1,0 +1,51 @@
+# The cells of a test case of sim, written by gen.py.
+GATE mux4 12 O=!s1*!s0*a+!s1*s0*b+s1*!s0*c+s1*s0*d;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE maj3 0
+    O = a b + c (a + b) ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE mix6 2.5 O=((a^b)*(c+d))^(e*!f);
+GATE aoi22 1 Y=!(a*b+c*d);
+GATE inv 0 O=a';
+GATE xnor2 2.5 O=(a^b)';
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE buf 12 Y=(a);
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE tie1 1
+    O = !CONST0 ;
+GATE and2 12 O=a*b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE xor3 0 O=(a^b)^c;
+GATE orn2 12 O=a+!b;
+GATE tie0 1 O=CONST0;
+GATE muxb 12 Z=s*d[1]+!s*d[0];
+GATE ao222 12
+    O = a b + c d + e f ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# ao222 has 6 pins
+GATE nor3 0 Y=!(a+b+c);
+GATE xor4 12
+    O = a^b^c^d ;
+GATE oai21 2.5 Y=((a|b) c)';
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE or2 0 O=a + b;
+# or2 has 2 pins
+GATE and3 2.5 O=a*b*c;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE mux2 2.5 O=(s&b)|(s'&a);
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE or3 0 O=a+b+c;
+GATE xor2 1 O=a*!b+!a*b;
+GATE oai22 12 Y=((a+b)(c+d))';
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE nand2 1
+    Y = !(a*b) ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# nand2 has 2 pins
+GATE nor2 0
+    Z = !a*!b ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# nor2 has 2 pins
+GATE nand3 1 Y=a'+b'+c';
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE and4 12 O=a*b*c*d;

@@ -1,0 +1,7 @@
+c The position of the error bit is no number that fits.
+c input_x 1 2
+c 3 e99999999999999999999
+p cnf 3 3
+-3 1 0
+-3 2 0
+3 -1 -2 0

@@ -1,0 +1,34 @@
+# The cells of a test case of sim, written by gen.py.
+GATE andn2 1 O=a&b';
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE and4 0 O=(a b)(c d);
+GATE tie0 0 O=CONST0;
+GATE mux2 0 O=(s&b)|(s'&a);
+GATE or3 1 O=a|b|c;
+GATE nand3 1 Y=!(a*b*c);
+# nand3 has 3 pins
+GATE tie1 0 O=!CONST0;
+GATE aoi22 2.5
+    Y = !(a*b+c*d) ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE oai22 0 Y=((a+b)(c+d))';
+# oai22 has 4 pins
+GATE nor3 12
+    Y = !(a+b+c) ;
+GATE oai21 1 Y=((a|b) c)';
+GATE nand2 12 Y=(a b)';
+# nand2 has 2 pins
+GATE aoi21 12 Y=(a b + c)';
+GATE nor2 2.5 Z=!a*!b;
+GATE and3 2.5
+    O = a*b*c ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE muxb 0 Z=s*d[1]+!s*d[0];
+GATE maj3 0 O=a b + c (a + b);
+GATE inv 12 O=a';
+GATE xnor2 12 O=a*b+!a*!b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE buf 12 Y=(a);
+GATE xor2 2.5 O=a*!b+!a*b;
+GATE or2 2.5 O=a+b;
+GATE or4 0 O=a+b+c+d;

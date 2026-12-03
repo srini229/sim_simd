@@ -1,0 +1,8 @@
+c Variable 4 is named as an error bit, and no clause defines it.
+c input_x 1 2
+c 3 e0
+c 4 e1
+p cnf 4 3
+-3 1 0
+-3 2 0
+3 -1 -2 0

@@ -1,0 +1,49 @@
+# The cells of a test case of sim, written by gen.py.
+GATE or2 1 O=a + b;
+GATE nand3 12 Y=!(a*b*c);
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE oai22 12
+    Y = ((a+b)(c+d))' ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE muxb 1 Z=s*d[1]+!s*d[0];
+GATE maj3 2.5 O=a*b+a*c+b*c;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE xor4 2.5 O=(a^b)^(c^d);
+GATE mux2 0
+    O = (s&b)|(s'&a) ;
+# mux2 has 3 pins
+GATE buf 0 Y=(a);
+GATE mux4 2.5
+    O = s1'(s0' a + s0 b) + s1 (s0' c + s0 d) ;
+GATE orn2 1 O=a+!b;
+GATE tie1 2.5
+    O = !CONST0 ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE or3 12 O=a+b+c;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE andn2 1 O=a*!b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# andn2 has 2 pins
+GATE nor2 12 Z=(a|b)';
+GATE aoi22 2.5 Y=(a b + c d)';
+# aoi22 has 4 pins
+GATE nor3 1 Y=a'b'c';
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE oai21 0 Y=!((a+b)*c);
+GATE aoi21 1
+    Y = !(a*b+c) ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE nand2 1 Y=!a+!b;
+GATE ao22 12
+    O = a*b+c*d ;
+GATE mix6 2.5 O=((a^b)*(c+d))^(e*!f);
+# mix6 has 6 pins
+GATE xor2 2.5 O=a ^ b;
+GATE tie0 12
+    O = CONST0 ;
+GATE xnor2 12 O=(a^b)';
+GATE ao222 12 O=a b + c d + e f;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# ao222 has 6 pins
+GATE and2 1 O=a*b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2

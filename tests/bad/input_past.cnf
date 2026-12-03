@@ -1,0 +1,7 @@
+c Input 9 is past the 3 variables of the p line.
+c input_x 1 2 9
+c 3 e0
+p cnf 3 3
+-3 1 0
+-3 2 0
+3 -1 -2 0

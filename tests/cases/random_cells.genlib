@@ -1,0 +1,118 @@
+# The cells of a test case of sim, written by gen.py.
+GATE f4_354f 0 out=in_0'*in_2'+in_2'*in_3'+in_1'*in_2*in_3+in_0'*in_1*in_3';
+GATE f4_cbd 12 O=!(A2'*B2|A1'*A2*B1|A1*A2'*B1'|B1*B2);
+GATE f4_83ca 2.5 O=A1&A2'&B1'|A1&A2&B2'|A2&B1&B2'|A1&A2&B1|A2'&B1'&B2;
+GATE f5_2a1be9cd 0 O=in_1*in_3'*in_4'+in_0*in_2'*in_4+in_0'*in_1'*in_2'*in_3'+in_0*in_1*in_4'+in_0*in_1'*in_2*in_3+in_0'*in_1'*in_2'*in_4'+in_1*in_2*in_4'+in_0'*in_1'*in_3'*in_4;
+GATE f6_b46f38ff11fe86c4 12 out=!(A1' A2' C1' C2'+A1' A2 B1 B2+A1 B1' B2 C1+A2' B1' B2 C2+A2' B2' C1' C2'+A1 A2 B1' C1' C2'+A1 A2' B1 B2 C2'+A2 B2 C1 C2'+A1' A2' B1' B2' C2'+A1' B1' B2 C1' C2+A2 B1 B2 C1' C2+A1' A2' B1 B2' C1 C2+A1 A2 B1 B2' C1 C2);
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# f6_b46f38ff11fe86c4 has 6 pins
+GATE f3_8a 12
+    O = A1&B1' + A1&A2 ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# f3_8a has 3 pins
+GATE f4_23c1 2.5 Y=!(A2*B1'|A1*A2'*B2'|A1'*A2'*B1|A2*B2);
+GATE f2_d 0 out=!A1 + A2;
+GATE f4_98b7 1 out=!A2&!B2 + A1&A2&B1 + !A1&!B1&!B2 + !A1&!A2&B1 + A1&A2&B2;
+GATE f6_5ca495fa5a91c89b 2.5 O=!A1&!A2&!B2&!C2 + A1&!B1&!B2&!C1 + A1&A2&B1&!B2 + !A1&B1&B2&C1 + B1&!B2&!C1&C2 + A1&A2&!C1&!C2 + A1&!B1&B2&C1&!C2 + !A1&!A2&B2&!C1&C2 + !A1&A2&!B1&B2&C2 + A1&A2&B1&!C1 + !A1&A2&B1&B2&!C2 + A1&A2&!B1&B2&C1 + A1&B1&!B2&C2 + !A1&A2&!B1&C1&C2;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f3_cd 2.5 out=in_1 + !in_0&!in_2;
+GATE f3_23 0 Y=!(b+a'&c);
+GATE f2_9 2.5 O=!(A1 !A2 + !A1 A2);
+GATE f4_91a4 0 out=A1&B1&B2'+A1'&A2'&B2+A1'&A2&B1'&B2'+A1&A2&B1;
+# f4_91a4 has 4 pins
+GATE f3_e1 1
+    out = in_0 in_2 + !in_0 !in_1 !in_2 + in_1 in_2 ;
+GATE f4_a629 1 Y=a !b c + !a !b !c !d + a b !c !d + a !b d + !a b !c d + a c d;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# f4_a629 has 4 pins
+GATE f4_ecc8 2.5 Y=in_0&in_1|in_1&in_2|in_1&in_3|in_0&in_2&in_3;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f2_8 12
+    Y = !(!a|!b) ;
+GATE f3_b4 2.5
+    Y = in_1'&in_2 + in_0'&in_1&in_2' + in_0&in_2 ;
+GATE f4_7a04 2.5 O=!(b'&d'|a&d'|a'&c'&d|c&d'|a&b&c);
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# f4_7a04 has 4 pins
+GATE f2_1 2.5 O=A1' A2';
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f2_7 12 Y=a'+b';
+GATE f3_89 12 Y=in_0 in_1 + !in_0 !in_1 !in_2;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f5_d66f8215 0
+    out = !in_0*!in_2*!in_3 + !in_0*in_1*in_4 + in_0*!in_1*!in_2*in_3 + in_0*in_1*in_2*in_3 + !in_2*!in_3*in_4 + !in_0*!in_1*!in_3*!in_4 + in_0*!in_1*!in_3*in_4 + !in_0*in_2*in_3*in_4 ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f3_36 1
+    O = !(a b|a' b' c'|b c) ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f3_85 0 O=!in_0&!in_2 + in_0&in_1&in_2;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# f3_85 has 3 pins
+GATE f5_d7386d6c 1 out=a' b e'+a' d e+b c' e'+a b' c d'+a b c' d'+a b' c e'+a' c' d+a' b' c e+b' c' d e+b c d e;
+# f5_d7386d6c has 5 pins
+GATE f3_25 1 Y=!a !c+a !b c;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f3_c6 12 Y=!a b+a !b !c+b c;
+GATE f3_76 12 out=!(a&b + a'&b'&c');
+GATE f3_3b 1 out=in_1'|in_0 in_2';
+GATE f3_ac 2.5 Y=b*!c+a*c;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# f3_ac has 3 pins
+GATE f4_38e5 12 out=!in_0 !in_2 !in_3 + in_0 !in_1 in_2 + in_1 in_2 !in_3 + in_0 in_1 !in_2 in_3 + !in_1 in_2 in_3;
+GATE f3_b3 2.5 Y=!in_1+in_0 in_2;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# f3_b3 has 3 pins
+GATE f3_7d 2.5 O=a'+b c'+b' c;
+GATE f1_2 0 Y=A1;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f6_b3c5268d9da316a1 12 out=!A1&!A2&!B1&!B2+A1&B1&!B2&!C2+!A1&!A2&B2&C1+A1&!A2&B2&C2+A1&A2&B1&C1+!A1&A2&!B1&B2&!C1+A2&!B1&B2&C1&!C2+!A1&!B1&!B2&C2+A1&A2&!B2&!C1&C2+A1&!A2&!B1&B2&!C1+!A1&!A2&B1&B2&!C2+!A2&!B1&!B2&C1&!C2+!A1&A2&!B2&C1&C2;
+GATE f5_81d07fba 12 O=!(!in_0 !in_2 !in_3+in_0 !in_1 in_4+in_1 !in_2 in_4+!in_0 in_2 in_3 in_4+!in_0 in_1 !in_3 !in_4+in_0 in_1 in_2 in_3 !in_4);
+# f5_81d07fba has 5 pins
+GATE f3_d2 2.5
+    Y = in_0'*in_2+in_0*in_1'*in_2'+in_1*in_2 ;
+GATE f4_4a6e 1 Y=A1*B1'|A1'*A2*B2'|A1*A2'*B2'|A1'*A2*B1;
+GATE f3_79 0 Y=!in_0 !in_1+in_0 in_1 !in_2+!in_0 in_2+!in_1 in_2;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f3_47 0 O=a'*c'|b'*c'|a'*b;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f6_ccda6559caa538a0 1 out=!(!in_0&!in_2&!in_4&!in_5|in_0&!in_1&!in_2&!in_4|!in_0&in_2&!in_3&!in_5|!in_0&!in_1&in_3&in_4|in_0&!in_2&!in_3&!in_5|in_1&in_2&in_3&!in_4&!in_5|!in_1&in_2&in_3&in_4|!in_0&in_1&!in_2&!in_3&in_5|in_0&!in_1&in_2&!in_3&in_5|in_0&in_1&in_2&!in_4&in_5|!in_0&!in_2&in_3&!in_5|in_0&!in_1&!in_2&in_3&in_5|in_0&!in_2&in_3&!in_4&in_5|!in_0&!in_1&in_2&in_3&in_5|!in_0&!in_1&!in_2&in_4&in_5);
+GATE f3_6b 1
+    out = !b !c+a !b+a !c+!a b c ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f6_1b6734b25c0c0310 1 Y=in_1&in_2'&in_4&in_5' + in_0&in_1'&in_3'&in_5 + in_1'&in_2&in_4'&in_5 + in_1'&in_2'&in_4&in_5 + in_1'&in_2'&in_3&in_4'&in_5' + in_0'&in_1'&in_2&in_3&in_4 + in_0'&in_1&in_3'&in_4&in_5 + in_0'&in_1'&in_2&in_3'&in_4' + in_0'&in_1&in_3&in_4&in_5' + in_0&in_1&in_2'&in_3&in_4 + in_0&in_2&in_3'&in_4'&in_5 + in_0'&in_1&in_2'&in_3&in_4'&in_5;
+GATE f3_4e 0 O=A1&B1'+A1'&A2;
+GATE f1_1 0
+    Y = a' ;
+GATE f3_b6 0 out=in_0 !in_1|!in_0 in_1 !in_2|!in_1 in_2|in_0 in_2;
+# f3_b6 has 3 pins
+GATE f6_e7c3401562c2d900 0
+    O = !(!d&!e&!f + a&!e&f + !a&!b&e&!f + b&!c&!d&e + !b&c&!d&e + a&!b&!e + !a&b&!c&!f + a&b&!c&e + !b&d&!e&f + b&c&!d&!e + !a&b&!c&d&!e + !a&!b&c&e + a&b&d&e&!f) ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f6_3655304321c133c8 12 O=!a b c !d|!b d !e !f|!b c d f|!a !d e f|a b !d !e !f|!a !b !c e !f|!b !c !d !e f|b c !d !f|a !b c d|!a b !c e f|a !b d e f;
+GATE f3_9b 2.5
+    Y = A1'&A2'|A1&B1'|A1&A2 ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f5_da56bb51 12 out=A1' A2' C1'+A1 B1' B2+A1' B1 C1+A1 B2 C1'+A1' B1 B2'+A1 A2 B2+A1 A2' B1' C1+A1' A2 B2' C1;
+GATE f3_c5 12
+    Y = !A1&!B1 + A2&B1 ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f2_b 0 O=!A2+A1;
+GATE f4_a12c 1 O=!(!A1*B1|!A2*!B1*!B2|A1*!B1*B2|A2*B1*!B2|!A1*A2*B2);
+GATE f4_f287 0 O=in_2&in_3|!in_0&!in_2&!in_3|in_0&!in_1&!in_2|in_0&in_1&in_2;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+# f4_f287 has 4 pins
+GATE f3_40 0 Y=!a*b*c;
+# f3_40 has 3 pins
+GATE f2_2 0 out=a !b;
+# f2_2 has 2 pins
+GATE f2_e 2.5 O=a + b;
+# f2_e has 2 pins
+GATE f4_45ba 0 out=A1&B2'|A1'&B1'&B2|A2'&B1&B2'|A1'&A2&B2;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2
+GATE f3_8 1 O=!(!in_0|!in_1|in_2);
+GATE f5_5dd961e6 2.5 out=!in_0*in_1*in_2|!in_0*!in_1*in_4|in_0*!in_1*!in_3*!in_4|in_1*in_2*!in_3|in_0*in_1*!in_2*in_4|!in_0*in_1*!in_3*!in_4|in_0*!in_1*in_2*!in_4|!in_0*!in_1*!in_2*in_3|!in_0*in_3*in_4;
+# f5_5dd961e6 has 5 pins
+GATE f5_575665b 2.5 out=!in_0*!in_1*!in_3|!in_0*!in_2*in_4|in_0*!in_1*!in_2*!in_4|!in_0*in_2*!in_3|!in_0*in_1*in_3*!in_4|in_0*!in_2*!in_3*!in_4|in_0*!in_1*in_3*!in_4|!in_1*in_2*!in_3*in_4;
+GATE f5_22f1a831 12 O=A1'*A2'*B2'+A1*A2'*B1+A1*A2*B2*C1'+B1*B2'*C1+A1*A2'*B2*C1;
+GATE f3_4 12
+    Y = in_0'*in_1*in_2' ;

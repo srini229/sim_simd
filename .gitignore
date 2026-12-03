@@ -1,0 +1,9 @@
+/sim
+/examples/jit_min
+/tests/build/
+/tests/failed/
+/work/
+/vacsem.csv
+/evoapprox.csv
+/docs
+__pycache__/

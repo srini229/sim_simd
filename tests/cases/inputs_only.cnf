@@ -1,0 +1,5 @@
+c A test case of sim, written by gen.py.
+c input_x 2 1 8 4 9 6 3 7 5
+p cnf 9 0
+c 3 e0
+c 6 e1

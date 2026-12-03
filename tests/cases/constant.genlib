@@ -1,0 +1,6 @@
+# The cells of a test case of sim, written by gen.py.
+GATE tie0 1
+    O = !CONST1 ;
+GATE tie1 12
+    O = CONST1 ;
+    PIN * UNKNOWN 1 999 1.0 0.2 1.0 0.2

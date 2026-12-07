@@ -7,8 +7,9 @@ gate is one instruction on that register. The program is one C++ file with
 no dependencies.
 
 It is the simulator of the tutorial *Exhaustive Bit-Parallel Simulation
-Using SIMD Extensions* ([`doc/tutorial.pdf`](doc/tutorial.pdf)). The
-tutorial builds it one piece at a time:
+Using SIMD Extensions* ([arXiv:2612.07223](https://arxiv.org/abs/2612.07223),
+[`doc/tutorial.pdf`](doc/tutorial.pdf)). The tutorial builds it one piece at
+a time:
 
 - The circuit is read as a gate-level Verilog netlist or as clauses (CNF).
   It becomes an and-inverter graph (AIG).
@@ -791,6 +792,21 @@ the machine has it.
 - The miters are built on one thread, whatever `SIM_THREADS` is.
 - macOS on x86-64 has not been run. Linux on x86-64, Linux on AArch64 and
   macOS on Apple silicon are run on GitHub (section 9).
+
+## Citing
+
+To cite the tutorial or the program:
+
+```bibtex
+@misc{ramprasath2026simd,
+  author        = {S. Ramprasath},
+  title         = {Exhaustive Bit-Parallel Simulation Using {SIMD} Extensions},
+  year          = {2026},
+  eprint        = {2612.07223},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LO}
+}
+```
 
 ## Licence
 

@@ -7,9 +7,10 @@ gate is one instruction on that register. The program is one C++ file with
 no dependencies.
 
 It is the simulator of the tutorial *Exhaustive Bit-Parallel Simulation
-Using SIMD Extensions* ([arXiv:2612.07223](https://arxiv.org/abs/2612.07223),
-[`doc/tutorial.pdf`](doc/tutorial.pdf)). The tutorial builds it one piece at
-a time:
+Using SIMD Extensions* ([arXiv:2612.07223](https://arxiv.org/abs/2612.07223)).
+[`doc/tutorial.pdf`](doc/tutorial.pdf) is a later, extended version of that
+text, and release v1.0 is the program of the arXiv version. The tutorial
+builds the simulator one piece at a time:
 
 - The circuit is read as a gate-level Verilog netlist or as clauses (CNF).
   It becomes an and-inverter graph (AIG).
@@ -22,7 +23,7 @@ a time:
   runs only in the blocks where one of those inputs changes (Section 4).
 
 On one core of an AMD Ryzen 9 7900X, the `2^32` assignments of a pair of
-16-bit multipliers take 2.0 s with AVX-512.
+16-bit multipliers take 1.5 s with AVX-512.
 
 Contents of this page:
 
@@ -70,7 +71,7 @@ $ ./sim examples/fa.v examples/gates.genlib
 inputs 3 (3 enumerated), error bits 2, ANDs 11
 AVX2: 7 instructions for the gates, 4 loads, stores and copies, 59 bytes of code, 256 assignments at a time
 one block holds every assignment: each instruction runs once; setup 0.000 s
-simulated in 0.000 s, 27% of it in the gates
+simulated in 0.000 s, 34% of it in the gates
 wce 2  pwce 0.375  pe 0.875  mae 1.25  mse 2
 counts: nonzero 7  sum_abs 10  sum_sq 16  wce_count 3
 ```
@@ -206,9 +207,10 @@ block runs about a third of the instructions.
 | Variable | Effect |
 |---|---|
 | `SIM_CACHE=0` | switches the cache off: every instruction runs on every block |
-| `SIM_CACHE_PLAN=1` | prints the plan: the order of the inputs and the groups (`2`: every instruction too) |
+| `SIM_CACHE_SCHEDULE=1` | prints the schedule: the order of the inputs and the groups (`2`: every instruction too) |
 | `SIM_CACHE_MB=<m>` | the memory that tables of kept values may take (default 1024, `0` for none) |
 | `SIM_THREADS=<t>` | splits the blocks over `t` threads (default 1) |
+| `SIM_PAIRS=1` | takes the sums of `|e|` and `e^2` from the counts of pairs of error bits also on a processor with GFNI, where they come from digits of seven bits |
 
 The counts are the same with and without the cache, and for any number of
 threads.
@@ -247,15 +249,17 @@ or `make log2` and `make mult20` run one of them. Every run is checked
 against its counts. `jit_min.c` is not an input of `sim` but a C program of
 its own, at the end of this section.
 
-| Run | One thread, AVX2 |
-|---|---|
-| `add16` | 1.7 s |
-| `mult16` | 2.8 s |
-| `log2` | 71 s |
-| `mult20` | 16 minutes |
+| Run | One thread, AVX2 | One thread, AVX-512 |
+|---|---|---|
+| `add16` | 1.0 s | 0.6 s |
+| `mult16` | 1.7 s | 1.5 s |
+| `log2` | 63 s | 39 s |
+| `mult20` | 9 minutes | 8 minutes |
 
-These times are from one core of an Intel Core i9-12900. `SIM_THREADS=<t>`
-in front of `make` shortens them, as in `SIM_THREADS=8 make long`.
+These times are from one core of an AMD Ryzen 9 7900X. The AVX2 times and
+the outputs shown below are from a build with `-DNO_AVX512` (Section 1).
+`SIM_THREADS=<t>` in front of `make` shortens them, as in
+`SIM_THREADS=8 make long`.
 
 ### orand: f = (a | b) & (c | d)
 
@@ -369,7 +373,7 @@ counts: nonzero 28  sum_abs 40  sum_sq 64  wce_count 12
 
 ```sh
 ./sim examples/add16.v examples/gates.genlib
-SIM_CACHE_PLAN=1 ./sim examples/add16.v examples/gates.genlib    # with the plan
+SIM_CACHE_SCHEDULE=1 ./sim examples/add16.v examples/gates.genlib    # with the schedule
 SIM_CACHE=0 ./sim examples/add16.v examples/gates.genlib         # without the cache
 ```
 
@@ -395,7 +399,8 @@ counts: nonzero 3864985600  sum_abs 205621559296  sum_sq 17592186044416  wce_cou
 
 The netlist is not synthesised, so all 32 inputs are enumerated. This miter
 is small, and most of the time goes to the metrics. The cache therefore
-gains little here: 1.7 s against 1.9 s on the i9-12900.
+gains little here: with AVX2 the run takes 0.97 s with the cache and
+0.92 s without it, and with AVX-512 0.60 s and 0.64 s.
 
 `examples/loa.py <n> <k>` writes such a miter for an `n`-bit adder with `k`
 approximate bits. `add3.v` is `loa.py 3 2`, and `add16.v` is `loa.py 16 8`.
@@ -415,15 +420,15 @@ miter has 32 inputs, 33 error bits and 1935 AND nodes:
 $ ./sim examples/mult16.cnf
 inputs 32 (32 enumerated), error bits 33, ANDs 1935
 AVX2: 1498 instructions for the gates, 620 loads, stores and copies, 15419 bytes of code, 256 assignments at a time
-23 groups, 0 of them with tables (0.0 MB); 33% of the instructions a block by the plan; setup 0.003 s
-simulated in 2.789 s, 30% of it in the gates
+23 groups, 0 of them with tables (0.0 MB); 33% of the instructions a block by the schedule; setup 0.003 s
+simulated in 1.719 s, 35% of it in the gates
 wce 269521160  pwce 2.328306437e-10  pe 0.09940650617  mae 1580904.923  mse 4.222559745e+14
 counts: nonzero 426947693  sum_abs 6789934943830016  sum_sq 1813575601069384043331584  wce_count 1
 ```
 
-One input in `2^32` reaches the worst case. Here the gates take half of
-the run without the cache, and the cache saves a third of the time: 2.8 s
-against 4.3 s on the same machine.
+One input in `2^32` reaches the worst case. Here the gates take more than
+half of the run without the cache, and the cache saves nearly a third of
+the time: 1.7 s against 2.4 s. With AVX-512 it is 1.5 s against 2.4 s.
 
 The two circuits are from the benchmarks of
 [VACSEM](https://github.com/changmg/VACSEM) (MIT licence, copyright 2022
@@ -444,8 +449,8 @@ SIM_THREADS=8 ./sim examples/log2.cnf
 $ ./sim examples/log2.cnf
 inputs 32 (32 enumerated), error bits 33, ANDs 61056
 AVX2: 54687 instructions for the gates, 23566 loads, stores and copies, 516682 bytes of code, 256 assignments at a time
-22 groups, 0 of them with tables (0.0 MB); 67% of the instructions a block by the plan; setup 0.091 s
-simulated in 71.198 s, 99% of it in the gates
+22 groups, 0 of them with tables (0.0 MB); 67% of the instructions a block by the schedule; setup 0.083 s
+simulated in 63.073 s, 99% of it in the gates
 wce 945708606  pwce 2.328306437e-10  pe 0.007812661817  mae 3559195.07  mse 2.322278051e+15
 counts: nonzero 33555127  sum_abs 15286626425575103  sum_sq 9974108282759363064244933  wce_count 1
 ```
@@ -464,7 +469,7 @@ neither the error rate nor the mean error distance of this pair.
 ### mult20: two 20-bit multipliers, 2^40 assignments
 
 ```sh
-./sim examples/mult20.cnf                   # about 16 minutes
+./sim examples/mult20.cnf                   # 8 to 9 minutes
 SIM_THREADS=8 ./sim examples/mult20.cnf
 ```
 
@@ -475,8 +480,8 @@ SIM_THREADS=8 ./sim examples/mult20.cnf
 $ ./sim examples/mult20.cnf
 inputs 40 (40 enumerated), error bits 41, ANDs 3011
 AVX2: 2316 instructions for the gates, 927 loads, stores and copies, 23587 bytes of code, 256 assignments at a time
-31 groups, 0 of them with tables (0.0 MB); 20% of the instructions a block by the plan; setup 0.005 s
-simulated in 948.931 s, 22% of it in the gates
+31 groups, 0 of them with tables (0.0 MB); 20% of the instructions a block by the schedule; setup 0.005 s
+simulated in 514.592 s, 28% of it in the gates
 wce 4295016712  pwce 2.229171514e-09  pe 0.09519973175  mae 4511812.543  mse 1.888883078e+16
 counts: nonzero 104673212025  sum_abs 4960790353893392384  sum_sq 20768489079987855851140415488  wce_count 2451
 ```
@@ -600,7 +605,7 @@ python3 miter.py $B/mult16-new.blif \
 ```
 
 On one core of an AMD Ryzen 9 7900X, the 274 miters take about four minutes
-to build. The enumeration then takes about 14 minutes with AVX2 and 9
+to build. The enumeration then takes about 11 minutes with AVX2 and 7
 minutes with AVX-512 on one thread. Most of it goes to the ten pairs of
 `log2`, whose miters have up to 61 000 AND nodes.
 
@@ -662,8 +667,8 @@ and the C model that the library ships for this circuit gives the same
 four counts when it is run on all `2^16` inputs.
 
 On one core of the same machine, the 552 miters take a few minutes to build,
-and the enumeration takes about four and a half minutes with AVX2 and three
-with AVX-512 on one thread. Nearly all of it goes to the 89 circuits of 32
+and the enumeration takes about a minute and a half on one thread, with AVX2
+or with AVX-512. Nearly all of it goes to the 89 circuits of 32
 inputs.
 
 ## 9. Tests
@@ -715,7 +720,7 @@ that `sim` reads. The files are in `tests/cases/` and the results in
 
 **The settings.** `tests/run.sh` runs each case eight times: as it is, with
 `SIM_CACHE=0`, with `SIM_CACHE_MB=0` and `0.01`, on 2 and on 64 threads, on
-3 threads without the cache, and with `SIM_CACHE_PLAN=2`. Every run must
+3 threads without the cache, and with `SIM_CACHE_SCHEDULE=2`. Every run must
 print the expected worst-case error and the four expected counts. Three
 more lines check that a table was used, that three threads ran, and that
 free inputs were left out.
@@ -733,8 +738,13 @@ and its message, never with a crash.
 | Build | Flags | What it adds |
 |---|---|---|
 | `sim-plain` | `-DNO_AVX512 -DNO_SHA3` | AVX2 on a machine with AVX-512; NEON without `eor3` and `bcax` |
-| `sim-tables` | `-DPLAN_COSTS=0,0,0,0,-1e30` | a plan that takes every table it can |
+| `sim-tables` | `-DSCHEDULE_COSTS=0,0,0,0,-1e30` | a schedule that takes every table it can |
 | `sim-checked` | `-fsanitize=address,undefined` | stops at a read out of bounds or at undefined behaviour |
+
+It then runs everything once more on `sim` itself with `SIM_PAIRS=1`. On an
+x86-64 processor with GFNI, the sums of `|e|` and `e^2` come from digits of
+seven bits, and this run checks the counts of pairs that every other
+processor uses.
 
 **The assembly file.** `make listing` runs `sim --asm` on every case, as it
 is, with `SIM_CACHE=0` and with `SIM_CACHE_MB=0.01`. `tests/listing.py`

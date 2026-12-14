@@ -37,7 +37,7 @@ small: $(SIM)
 	@echo; echo 'all seven results are as expected'
 
 big: $(SIM)
-	$(call run,SIM_CACHE_PLAN=1 ,add16.v $(LIB),$(ADD16))
+	$(call run,SIM_CACHE_SCHEDULE=1 ,add16.v $(LIB),$(ADD16))
 	$(call run,SIM_CACHE=0 ,add16.v $(LIB),$(ADD16))
 	$(call run,,mult16.cnf,$(MULT16))
 	$(call run,SIM_CACHE=0 ,mult16.cnf,$(MULT16))

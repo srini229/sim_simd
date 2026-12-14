@@ -536,7 +536,7 @@ def multiplier_miter(n, cut, bias=None):
 
 def cones(rng, inside, sets, gates):
     """Blocks of logic, each on its own set of the inputs after the first `inside`, joined at the end.
-    What a block computes comes back whenever the other inputs change, which is where the plan of sim
+    What a block computes comes back whenever the other inputs change, which is where the schedule of sim
     keeps a table. sets: the inputs of each block; gates: how many gates each has, in one chain."""
     c = Circuit(inside + 1 + max(max(s) for s in sets))
     tops = []
@@ -732,7 +732,7 @@ def write_cases(folder):
     s.verilog("error70", random_circuit(R(3), 11, 300, 70, lib_cells))
     s.cnf("error130", random_circuit(R(4), 13, 400, 130, any_function(4)))
 
-    # blocks of logic on separate inputs: the plan keeps tables; and many levels
+    # blocks of logic on separate inputs: the schedule keeps tables; and many levels
     s.cnf("cones", cones(R(5), 8, [range(0, 5), range(5, 9), range(9, 12)], [200, 200, 200]), in_order=True)
     s.cnf("cones_no_inside", cones(R(6), 0, [range(0, 7), range(7, 13), range(13, 19)], [150, 150, 150]), in_order=True)
     # two blocks share three inputs with a third: the table of one takes instructions that the other counted on
@@ -805,7 +805,7 @@ def write_cases(folder):
 
 def fuzz(count, seed, sim):
     settings = [{}, {"SIM_CACHE": "0"}, {"SIM_CACHE_MB": "0"}, {"SIM_THREADS": "2"}, {"SIM_THREADS": "3", "SIM_CACHE": "0"},
-                {"SIM_THREADS": "7"}, {"SIM_CACHE_PLAN": "2"}]
+                {"SIM_THREADS": "7"}, {"SIM_CACHE_SCHEDULE": "2"}]
     rng = random.Random(seed)
     with tempfile.TemporaryDirectory() as tmp:
         for i in range(count):

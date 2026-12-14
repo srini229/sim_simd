@@ -26,7 +26,7 @@
 // instructions are split into groups by the inputs they depend on. A group
 // runs when one of those changed, which for most is far from every register;
 // where its inputs take the same values again and again, what it computed the
-// first time is kept in a table and copied back (see plan). The error bits
+// first time is kept in a table and copied back (see schedule). The error bits
 // are still read for every register.
 //
 // Environment: SIM_THREADS=<t> splits the blocks over t threads (default 1);
@@ -34,7 +34,9 @@
 // counts do not depend on t. SIM_CACHE=0 switches the cache off (every
 // instruction then runs for every register, or block); SIM_CACHE_MB, the
 // memory the tables may take (1024; 0: no tables; with more than one thread
-// there are none); SIM_CACHE_PLAN=1 prints the plan (2: every instruction too).
+// there are none); SIM_CACHE_SCHEDULE=1 prints the schedule (2: every instruction too).
+// SIM_PAIRS=1 takes the sums of |e| and e^2 from the counts of pairs of error
+// bits also on a processor with GFNI, where they come from digits of seven bits.
 //
 // sim --asm <out.s> <files> also writes the code as an assembly file: every
 // instruction with its bytes, with what it computes on the signals of the
@@ -43,7 +45,7 @@
 //
 // build: g++ -std=c++17 -O3 -march=native -pthread -o sim sim.cc   (x86-64 or AArch64; -mcpu=native there)
 //        -DNO_AVX512 keeps to AVX2, -DNO_SHA3 to the base NEON instructions
-//        -DPLAN_COSTS=... sets what the plan counts (see PLAN_COSTS); '0,0,0,0,-1e30' takes every table
+//        -DSCHEDULE_COSTS=... sets what the schedule counts (see SCHEDULE_COSTS); '0,0,0,0,-1e30' takes every table
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -1401,6 +1403,286 @@ struct Jit
 };
 
 // an unsigned integer of any size: the sums of |e| and e^2 pass 128 bits on wide outputs
+#if defined(__x86_64__)
+// The metrics of a block on 256-bit registers, for a register of four words on a
+// processor with AVX2 and GFNI. The sum of e^2 from the ones of every pair
+// a[i] & a[j] costs K (K + 1) / 2 counts a block. Here the K slices of |e|
+// become digits of seven bits, one byte for each assignment: seven slices are
+// interleaved byte by byte, so that a 64-bit word holds eight assignments of
+// each of them, and vgf2p8affineqb transposes this 8 x 8 matrix of bits. The sum
+// of |e| is then the sum of the digits (vpsadbw) and the sum of e^2 is made of
+// the sums of the products of two digits (vpmaddubsw, which takes one factor as
+// signed: hence seven bits and not eight). All sums are integers and exact.
+struct DigitSums
+{
+	const int K, ND, NP;			 // slices of |e|, digits, pairs of digits d <= f
+	uint64_t *mem;					 // registers: a[K], D[8 ND], s32[NP], d64[ND]
+	std::vector<uint64_t> sum, prod; // the totals of a digit and of a pair, after finish()
+	uint32_t pending = 0;			 // blocks in s32 since the last flush
+
+	explicit DigitSums(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0)
+	{
+		const size_t bytes = (size_t)(K + 9 * ND + NP) * 32;
+		mem = (uint64_t *)std::aligned_alloc(32, bytes);
+		std::memset(mem, 0, bytes);
+	}
+	~DigitSums() { std::free(mem); }
+	DigitSums(const DigitSums &) = delete;
+
+	__attribute__((target("avx2,popcnt"))) static uint64_t ones(__m256i x)
+	{
+		return _mm_popcnt_u64(_mm256_extract_epi64(x, 0)) + _mm_popcnt_u64(_mm256_extract_epi64(x, 1)) +
+			   _mm_popcnt_u64(_mm256_extract_epi64(x, 2)) + _mm_popcnt_u64(_mm256_extract_epi64(x, 3));
+	}
+	// the sum of the four 64-bit parts of a register, taken from the register itself and not through memory
+	__attribute__((target("avx2"))) static uint64_t sum64(__m256i x)
+	{
+		const __m128i s = _mm_add_epi64(_mm256_castsi256_si128(x), _mm256_extracti128_si256(x, 1));
+		return (uint64_t)_mm_cvtsi128_si64(s) + (uint64_t)_mm_extract_epi64(s, 1);
+	}
+	// a 32-bit part of s32 grows by at most 8 * 4 * 127^2 a block: 4096 blocks fit
+	__attribute__((target("avx2"))) void flush()
+	{
+		__m256i *s32 = (__m256i *)mem + K + 8 * ND;
+		for (int p = 0; p < NP; ++p)
+		{
+			const __m256i x = s32[p]; // its eight 32-bit parts, widened to 64 bits and added
+			prod[p] += sum64(_mm256_add_epi64(_mm256_cvtepu32_epi64(_mm256_castsi256_si128(x)), _mm256_cvtepu32_epi64(_mm256_extracti128_si256(x, 1))));
+			s32[p] = _mm256_setzero_si256();
+		}
+		pending = 0;
+	}
+	__attribute__((target("avx2"))) void finish()
+	{
+		flush();
+		const __m256i *d64 = (const __m256i *)mem + K + 8 * ND + NP;
+		for (int d = 0; d < ND; ++d) sum[d] = sum64(d64[d]);
+	}
+	// one block: E[k] is slice k of e (two's complement, the sign at K - 1), valid the assignments that count
+	__attribute__((target("avx2,gfni,popcnt")))
+	void block(const uint64_t *const *E, const uint64_t *valid, uint64_t &nonzero, std::vector<uint64_t> &wce, uint64_t &wce_count,
+			   std::vector<uint64_t> &big)
+	{
+		__m256i *a = (__m256i *)mem, *D = a + K, *s32 = D + 8 * ND, *d64 = s32 + NP;
+		const __m256i zero = _mm256_setzero_si256(), val = _mm256_loadu_si256((const __m256i *)valid);
+		__m256i any = zero;
+		for (int k = 0; k < K; ++k) any = _mm256_or_si256(any, _mm256_loadu_si256((const __m256i *)E[k]));
+		any = _mm256_and_si256(any, val);
+		if (_mm256_testz_si256(any, any)) return;
+		nonzero += ones(any);
+		// |e| = (e ^ s) + s: x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
+		const __m256i sg = _mm256_loadu_si256((const __m256i *)E[K - 1]);
+		__m256i carry = _mm256_and_si256(sg, val);
+		for (int k = 0; k < K; ++k)
+		{
+			const __m256i x = _mm256_and_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *)E[k]), sg), val);
+			a[k] = _mm256_xor_si256(x, carry);
+			carry = _mm256_and_si256(carry, x);
+		}
+		// the digits. The transpose puts the slice of byte j of a word at bit 7 - j, so byte 0 is the
+		// empty eighth slice and byte j is slice 7d + 7 - j. Byte p of the result is assignment p of the eight.
+		const __m256i ident = _mm256_set1_epi64x((long long)0x8040201008040201ull), one16 = _mm256_set1_epi16(1);
+		for (int d = 0; d < ND; ++d)
+		{
+			__m256i r[8], u[8], v[8];
+			r[0] = zero;
+			for (int j = 1; j < 8; ++j) r[j] = 7 * d + 7 - j < K ? a[7 * d + 7 - j] : zero;
+			for (int j = 0; j < 4; ++j) u[2 * j] = _mm256_unpacklo_epi8(r[2 * j], r[2 * j + 1]), u[2 * j + 1] = _mm256_unpackhi_epi8(r[2 * j], r[2 * j + 1]);
+			for (int j = 0; j < 2; ++j)
+			{
+				v[4 * j] = _mm256_unpacklo_epi16(u[4 * j], u[4 * j + 2]), v[4 * j + 1] = _mm256_unpackhi_epi16(u[4 * j], u[4 * j + 2]);
+				v[4 * j + 2] = _mm256_unpacklo_epi16(u[4 * j + 1], u[4 * j + 3]), v[4 * j + 3] = _mm256_unpackhi_epi16(u[4 * j + 1], u[4 * j + 3]);
+			}
+			for (int j = 0; j < 4; ++j)
+			{
+				D[d * 8 + 2 * j] = _mm256_gf2p8affine_epi64_epi8(ident, _mm256_unpacklo_epi32(v[j], v[j + 4]), 0);
+				D[d * 8 + 2 * j + 1] = _mm256_gf2p8affine_epi64_epi8(ident, _mm256_unpackhi_epi32(v[j], v[j + 4]), 0);
+			}
+		}
+		int p = 0;
+		for (int d = 0; d < ND; ++d)
+		{
+			__m256i sd = d64[d];
+			for (int c = 0; c < 8; ++c) sd = _mm256_add_epi64(sd, _mm256_sad_epu8(D[d * 8 + c], zero));
+			d64[d] = sd;
+			for (int f = d; f < ND; ++f, ++p)
+			{
+				__m256i sp = s32[p];
+				for (int c = 0; c < 8; ++c) sp = _mm256_add_epi32(sp, _mm256_madd_epi16(_mm256_maddubs_epi16(D[d * 8 + c], D[f * 8 + c]), one16));
+				s32[p] = sp;
+			}
+		}
+		if (++pending == 4096) flush();
+		// The largest |e|. Few blocks reach the largest so far, so the block is first compared with
+		// it from the top bit down: eq are the assignments that equal it down to bit k. An assignment
+		// with a 1 where it has a 0 is above it, and with none left to equal it the block is done.
+		bool above = false;
+		__m256i eq = val;
+		for (int k = K; k-- > 0;)
+		{
+			const __m256i hit = _mm256_and_si256(eq, a[k]);
+			const bool some = !_mm256_testz_si256(hit, hit);
+			if ((wce[k >> 6] >> (k & 63)) & 1)
+			{
+				eq = hit;
+				if (!some) break;
+			}
+			else if (some)
+			{
+				above = true;
+				break;
+			}
+		}
+		if (!above)
+		{
+			if (!_mm256_testz_si256(eq, eq)) wce_count += ones(eq);
+			return;
+		}
+		// a new largest |e|: its bits from the top down, and the assignments that have it
+		__m256i most = any;
+		std::fill(big.begin(), big.end(), 0);
+		for (int k = K; k-- > 0;)
+		{
+			const __m256i t = _mm256_and_si256(most, a[k]);
+			if (!_mm256_testz_si256(t, t)) most = t, big[k / 64] |= 1ull << (k % 64);
+		}
+		wce = big, wce_count = ones(most);
+	}
+};
+
+// The same on 512-bit registers, for a register of eight words on a processor
+// with AVX-512BW and GFNI. A block is 512 assignments and a digit again fills
+// eight registers. The unpack instructions work within each 128 bits, as on
+// AVX2: the bytes of a register hold the assignments in another order, the same
+// one for every digit, and no sum depends on it.
+struct DigitSums8
+{
+	const int K, ND, NP;			 // slices of |e|, digits, pairs of digits d <= f
+	uint64_t *mem;					 // registers: a[K], D[8 ND], s32[NP], d64[ND]
+	std::vector<uint64_t> sum, prod; // the totals of a digit and of a pair, after finish()
+	uint32_t pending = 0;			 // blocks in s32 since the last flush
+
+	explicit DigitSums8(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0)
+	{
+		const size_t bytes = (size_t)(K + 9 * ND + NP) * 64;
+		mem = (uint64_t *)std::aligned_alloc(64, bytes);
+		std::memset(mem, 0, bytes);
+	}
+	~DigitSums8() { std::free(mem); }
+	DigitSums8(const DigitSums8 &) = delete;
+
+	__attribute__((target("avx512f,popcnt"))) static uint64_t ones(__m512i x)
+	{
+		uint64_t q[8], n = 0;
+		_mm512_storeu_si512(q, x);
+		for (int i = 0; i < 8; ++i) n += _mm_popcnt_u64(q[i]);
+		return n;
+	}
+	// a 32-bit part of s32 grows by at most 8 * 4 * 127^2 a block, as on AVX2: 4096 blocks fit
+	__attribute__((target("avx512f"))) void flush()
+	{
+		__m512i *s32 = (__m512i *)mem + K + 8 * ND;
+		for (int p = 0; p < NP; ++p)
+		{
+			const __m512i x = s32[p]; // its sixteen 32-bit parts, widened to 64 bits and added, not through memory
+			prod[p] += (uint64_t)_mm512_reduce_add_epi64(
+				_mm512_add_epi64(_mm512_cvtepu32_epi64(_mm512_castsi512_si256(x)), _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(x, 1))));
+			s32[p] = _mm512_setzero_si512();
+		}
+		pending = 0;
+	}
+	__attribute__((target("avx512f"))) void finish()
+	{
+		flush();
+		const __m512i *d64 = (const __m512i *)mem + K + 8 * ND + NP;
+		for (int d = 0; d < ND; ++d) sum[d] = (uint64_t)_mm512_reduce_add_epi64(d64[d]);
+	}
+	// one block: E[k] is slice k of e (two's complement, the sign at K - 1), valid the assignments that count
+	__attribute__((target("avx512f,avx512bw,gfni,popcnt")))
+	void block(const uint64_t *const *E, const uint64_t *valid, uint64_t &nonzero, std::vector<uint64_t> &wce, uint64_t &wce_count,
+			   std::vector<uint64_t> &big)
+	{
+		__m512i *a = (__m512i *)mem, *D = a + K, *s32 = D + 8 * ND, *d64 = s32 + NP;
+		const __m512i zero = _mm512_setzero_si512(), val = _mm512_loadu_si512(valid);
+		__m512i any = zero;
+		for (int k = 0; k < K; ++k) any = _mm512_or_si512(any, _mm512_loadu_si512(E[k]));
+		any = _mm512_and_si512(any, val);
+		if (!_mm512_test_epi64_mask(any, any)) return;
+		nonzero += ones(any);
+		// |e| = (e ^ s) + s: x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
+		const __m512i sg = _mm512_loadu_si512(E[K - 1]);
+		__m512i carry = _mm512_and_si512(sg, val);
+		for (int k = 0; k < K; ++k)
+		{
+			const __m512i x = _mm512_ternarylogic_epi64(_mm512_loadu_si512(E[k]), sg, val, 0x28); // (e ^ s) & valid
+			a[k] = _mm512_xor_si512(x, carry);
+			carry = _mm512_and_si512(carry, x);
+		}
+		// the digits: byte 0 of a word is the empty eighth slice and byte j is slice 7d + 7 - j, as on AVX2
+		const __m512i ident = _mm512_set1_epi64((long long)0x8040201008040201ull), one16 = _mm512_set1_epi16(1);
+		for (int d = 0; d < ND; ++d)
+		{
+			__m512i r[8], u[8], v[8];
+			r[0] = zero;
+			for (int j = 1; j < 8; ++j) r[j] = 7 * d + 7 - j < K ? a[7 * d + 7 - j] : zero;
+			for (int j = 0; j < 4; ++j) u[2 * j] = _mm512_unpacklo_epi8(r[2 * j], r[2 * j + 1]), u[2 * j + 1] = _mm512_unpackhi_epi8(r[2 * j], r[2 * j + 1]);
+			for (int j = 0; j < 2; ++j)
+			{
+				v[4 * j] = _mm512_unpacklo_epi16(u[4 * j], u[4 * j + 2]), v[4 * j + 1] = _mm512_unpackhi_epi16(u[4 * j], u[4 * j + 2]);
+				v[4 * j + 2] = _mm512_unpacklo_epi16(u[4 * j + 1], u[4 * j + 3]), v[4 * j + 3] = _mm512_unpackhi_epi16(u[4 * j + 1], u[4 * j + 3]);
+			}
+			for (int j = 0; j < 4; ++j)
+			{
+				D[d * 8 + 2 * j] = _mm512_gf2p8affine_epi64_epi8(ident, _mm512_unpacklo_epi32(v[j], v[j + 4]), 0);
+				D[d * 8 + 2 * j + 1] = _mm512_gf2p8affine_epi64_epi8(ident, _mm512_unpackhi_epi32(v[j], v[j + 4]), 0);
+			}
+		}
+		int p = 0;
+		for (int d = 0; d < ND; ++d)
+		{
+			__m512i sd = d64[d];
+			for (int c = 0; c < 8; ++c) sd = _mm512_add_epi64(sd, _mm512_sad_epu8(D[d * 8 + c], zero));
+			d64[d] = sd;
+			for (int f = d; f < ND; ++f, ++p)
+			{
+				__m512i sp = s32[p];
+				for (int c = 0; c < 8; ++c) sp = _mm512_add_epi32(sp, _mm512_madd_epi16(_mm512_maddubs_epi16(D[d * 8 + c], D[f * 8 + c]), one16));
+				s32[p] = sp;
+			}
+		}
+		if (++pending == 4096) flush();
+		// the largest |e|: the block against the largest so far, from the top bit down, as on AVX2
+		bool above = false;
+		__m512i eq = val;
+		for (int k = K; k-- > 0;)
+		{
+			const bool some = _mm512_test_epi64_mask(eq, a[k]);
+			if ((wce[k >> 6] >> (k & 63)) & 1)
+			{
+				eq = _mm512_and_si512(eq, a[k]);
+				if (!some) break;
+			}
+			else if (some)
+			{
+				above = true;
+				break;
+			}
+		}
+		if (!above)
+		{
+			if (_mm512_test_epi64_mask(eq, eq)) wce_count += ones(eq);
+			return;
+		}
+		// a new largest |e|: its bits from the top down, and the assignments that have it
+		__m512i most = any;
+		std::fill(big.begin(), big.end(), 0);
+		for (int k = K; k-- > 0;)
+			if (_mm512_test_epi64_mask(most, a[k])) most = _mm512_and_si512(most, a[k]), big[k / 64] |= 1ull << (k % 64);
+		wce = big, wce_count = ones(most);
+	}
+};
+#endif
+
 struct Big
 {
 	std::vector<uint64_t> w; // least significant first
@@ -1450,14 +1732,14 @@ struct Big
 	}
 };
 
-// What the plan counts, in instructions: the call of a fragment; the copy of
+// What the schedule counts, in instructions: the call of a fragment; the copy of
 // one register to or from a table that stays in the cache, and one that does
 // not; the first write of a byte of a table; the least a table must save.
-#ifndef PLAN_COSTS
-#define PLAN_COSTS 16, 3, 24, 1.0, 8
+#ifndef SCHEDULE_COSTS
+#define SCHEDULE_COSTS 16, 3, 24, 1.0, 8
 #endif
-static const double plan_costs[5] = {PLAN_COSTS};
-static const double CALL = plan_costs[0], COPY = plan_costs[1], COPY_FAR = plan_costs[2], TOUCH = plan_costs[3], LEAST = plan_costs[4];
+static const double schedule_costs[5] = {SCHEDULE_COSTS};
+static const double CALL = schedule_costs[0], COPY = schedule_costs[1], COPY_FAR = schedule_costs[2], TOUCH = schedule_costs[3], LEAST = schedule_costs[4];
 static const double NEAR_BYTES = 1 << 20;
 
 // the bits of x that mask selects, packed
@@ -1487,7 +1769,7 @@ struct Group
 	uint64_t *table = nullptr; // width registers for each value of the masked bits
 };
 
-struct Plan
+struct Schedule
 {
 	int no = 0;                          // inputs that are bits of the block number
 	std::vector<int> inside, at;         // the inputs that vary inside a register; the input at each bit of the block number
@@ -1495,8 +1777,8 @@ struct Plan
 	std::vector<std::vector<int>> steps; // steps[c]: the groups to run when c is the highest bit that changed
 	std::vector<int> eslot;              // the slot of each error bit
 	int slots = 0, tables = 0;
-	double table_bytes = 0, share = 1; // share: instructions run a block, of all of them, as the plan counts
-	std::vector<std::string> notes;    // the plan in words, when asked for
+	double table_bytes = 0, share = 1; // share: instructions run a block, of all of them, as the schedule counts
+	std::vector<std::string> notes;    // the schedule in words, when asked for
 };
 
 // What is computed when. A block is one register of assignments: the inputs
@@ -1522,9 +1804,9 @@ struct Plan
 // what depends on no bit (once), the tables as they were picked (a later one
 // may read an earlier one, never the reverse), the levels from the highest.
 // Without the cache, every instruction is of level 0 and there is no table.
-static Plan plan(const Mapped &mp, const Target &tg, Jit &jit, bool cache, double budget, int show)
+static Schedule schedule(const Mapped &mp, const Target &tg, Jit &jit, bool cache, double budget, int show)
 {
-	Plan P;
+	Schedule P;
 	const int n = mp.n, G = mp.ops.size(), K = mp.outs.size();
 	const int no = P.no = std::max(0, n - (6 + __builtin_ctz(tg.words)));
 	const double reg_bytes = 8.0 * tg.words;
@@ -1718,7 +2000,7 @@ static Plan plan(const Mapped &mp, const Target &tg, Jit &jit, bool cache, doubl
 		fprintf(asm_out, "\t.text\n");
 	}
 
-	// the plan in words: x<i> is input i of the circuit, v<i> the value of instruction i
+	// the schedule in words: x<i> is input i of the circuit, v<i> the value of instruction i
 	if (show)
 	{
 		auto inputs = [&](const std::vector<int> &xs) {
@@ -1726,18 +2008,18 @@ static Plan plan(const Mapped &mp, const Target &tg, Jit &jit, bool cache, doubl
 			for (int v : xs) s += " " + std::to_string(mp.in[v]);
 			return s;
 		};
-		P.notes.push_back("plan: inputs inside a register:" + inputs(P.inside));
-		if (no) P.notes.push_back("plan: inputs at bits 0 to " + std::to_string(no - 1) + " of the block number:" + inputs(P.at));
+		P.notes.push_back("schedule: inputs inside a register:" + inputs(P.inside));
+		if (no) P.notes.push_back("schedule: inputs at bits 0 to " + std::to_string(no - 1) + " of the block number:" + inputs(P.at));
 		std::vector<int> by(no + 1, 0);
 		for (int i = 0; i < G; ++i) ++by[level(pm[n + i])];
-		std::string s = "plan: instructions at levels 0 to " + std::to_string(no) + ":";
+		std::string s = "schedule: instructions at levels 0 to " + std::to_string(no) + ":";
 		for (int c : by) s += " " + std::to_string(c);
 		P.notes.push_back(s);
 		for (size_t gi = 0; gi < P.groups.size(); ++gi)
 		{
 			const Group &g = P.groups[gi];
 			char line[256];
-			snprintf(line, sizeof line, "plan: group %zu: %s: instructions %zu, values kept %d, error bits %zu", gi, when(g).c_str(), g.ops.size(),
+			snprintf(line, sizeof line, "schedule: group %zu: %s: instructions %zu, values kept %d, error bits %zu", gi, when(g).c_str(), g.ops.size(),
 					 g.width - (int)g.err.size(), g.err.size());
 			P.notes.push_back(line);
 		}
@@ -1749,14 +2031,14 @@ static Plan plan(const Mapped &mp, const Target &tg, Jit &jit, bool cache, doubl
 		for (int i = 0; i < G; ++i)
 		{
 			const Op &o = mp.ops[i];
-			std::string s = "plan: v" + std::to_string(i) + " = " + names[o.kind] + "(";
+			std::string s = "schedule: v" + std::to_string(i) + " = " + names[o.kind] + "(";
 			for (int j = 0; j < o.k; ++j) s += (j ? ", " : "") + name(o.in[j]);
 			s += "): bits";
 			for (uint64_t x = pm[n + i]; x; x &= x - 1) s += " " + std::to_string(__builtin_ctzll(x));
 			if (!pm[n + i]) s += " -";
 			P.notes.push_back(s + ", level " + std::to_string(level(pm[n + i])) + ", group " + std::to_string(group_of[i]));
 		}
-		std::string s = "plan: error bits 0 to " + std::to_string(K - 1) + ":";
+		std::string s = "schedule: error bits 0 to " + std::to_string(K - 1) + ":";
 		for (const Output &o : mp.outs) s += o.val < 0 ? (o.inv ? " 1" : " 0") : std::string(o.inv ? " ~" : " ") + name(o.val);
 		P.notes.push_back(s);
 	}
@@ -1868,8 +2150,8 @@ int main(int argc, char **argv)
 	const char *on = std::getenv("SIM_CACHE");
 	const bool cache = !on || std::atoi(on);
 	Jit jit(tg);
-	const char *show = std::getenv("SIM_CACHE_PLAN");
-	const Plan P = plan(mp, tg, jit, cache, table_mb * 1048576.0, show ? std::atoi(show) : 0);
+	const char *show = std::getenv("SIM_CACHE_SCHEDULE");
+	const Schedule P = schedule(mp, tg, jit, cache, table_mb * 1048576.0, show ? std::atoi(show) : 0);
 	if (asm_out) fclose(asm_out), asm_out = nullptr;
 	const int no = P.no;
 	printf("%s: %zu instructions for the gates, %zu loads, stores and copies, %zu bytes of code, %d assignments at a time\n", tg.name, jit.gates,
@@ -1877,7 +2159,7 @@ int main(int argc, char **argv)
 	if (!no) printf("one block holds every assignment: each instruction runs once; setup %.3f s\n", secs(t0));
 	else if (!cache) printf("cache off (SIM_CACHE=0): every instruction runs on every block; setup %.3f s\n", secs(t0));
 	else
-		printf("%zu groups, %d of them with tables (%.1f MB); %.0f%% of the instructions a block by the plan; setup %.3f s\n", P.groups.size(),
+		printf("%zu groups, %d of them with tables (%.1f MB); %.0f%% of the instructions a block by the schedule; setup %.3f s\n", P.groups.size(),
 			   P.tables, P.table_bytes / 1048576.0, 100 * P.share, secs(t0));
 	for (const std::string &s : P.notes) puts(s.c_str());
 
@@ -1899,10 +2181,19 @@ int main(int argc, char **argv)
 	// every block, so no two of them may lie in one cache line.
 	struct alignas(64) Totals
 	{
-		std::vector<uint64_t> pair_ones, wce;
+		std::vector<uint64_t> pair_ones, wce, dsum, dprod; // dsum and dprod: the sums of DigitSums, when it is used in place of pair_ones
 		uint64_t nonzero = 0, wce_count = 0;
 		double t_gates = 0, t_all = 0;
 	};
+	// SIM_PAIRS=1 keeps the counts of pairs on a processor that can do the digits
+	int digits = 0; // the words of the register whose digits are used, or 0 for the pairs
+#if defined(__x86_64__)
+	if (__builtin_cpu_supports("gfni") && !std::getenv("SIM_PAIRS"))
+	{
+		if (W == 4 && __builtin_cpu_supports("avx2")) digits = 4;
+		if (W == 8 && __builtin_cpu_supports("avx512bw")) digits = 8;
+	}
+#endif
 	// the blocks first to last - 1, on values that belong to the calling thread; the code is shared
 	auto run = [&](uint64_t first, uint64_t last, Totals &T) {
 		uint64_t *V = (uint64_t *)std::aligned_alloc(64, (size_t)P.slots * 64);
@@ -1916,6 +2207,10 @@ int main(int argc, char **argv)
 		std::vector<uint64_t> a((size_t)K * W), big(K / 64 + 1);
 		std::vector<int> live;
 		T.pair_ones.assign((size_t)K * K, 0), T.wce.assign(K / 64 + 1, 0);
+#if defined(__x86_64__)
+		DigitSums *ds = digits == 4 ? new DigitSums(K) : nullptr;
+		DigitSums8 *ds8 = digits == 8 ? new DigitSums8(K) : nullptr;
+#endif
 		for (uint64_t blk = first; blk < last; ++blk)
 		{
 			// the bits of the block number that changed: 0 to top. The first
@@ -1942,49 +2237,56 @@ int main(int argc, char **argv)
 			}
 			if (timed) tb = std::chrono::steady_clock::now();
 
-			uint64_t any[8] = {}, some = 0;
-			for (int k = 0; k < K; ++k)
-				for (int w = 0; w < W; ++w) any[w] |= E[k][w];
-			for (int w = 0; w < W; ++w) any[w] &= valid[w], some |= any[w], T.nonzero += __builtin_popcountll(any[w]);
-			if (some)
+#if defined(__x86_64__)
+			if (ds) ds->block(E.data(), valid, T.nonzero, T.wce, T.wce_count, big);
+			else if (ds8) ds8->block(E.data(), valid, T.nonzero, T.wce, T.wce_count, big);
+			else
+#endif
 			{
-				// x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
-				uint64_t carry[8];
-				const uint64_t *sg = E[K - 1];
-				for (int w = 0; w < W; ++w) carry[w] = sg[w] & valid[w];
-				live.clear();
+				uint64_t any[8] = {}, some = 0;
 				for (int k = 0; k < K; ++k)
+					for (int w = 0; w < W; ++w) any[w] |= E[k][w];
+				for (int w = 0; w < W; ++w) any[w] &= valid[w], some |= any[w], T.nonzero += __builtin_popcountll(any[w]);
+				if (some)
 				{
-					uint64_t nz = 0;
-					for (int w = 0; w < W; ++w)
+					// x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
+					uint64_t carry[8];
+					const uint64_t *sg = E[K - 1];
+					for (int w = 0; w < W; ++w) carry[w] = sg[w] & valid[w];
+					live.clear();
+					for (int k = 0; k < K; ++k)
 					{
-						const uint64_t x = (E[k][w] ^ sg[w]) & valid[w];
-						nz |= a[k * W + w] = x ^ carry[w];
-						carry[w] &= x;
+						uint64_t nz = 0;
+						for (int w = 0; w < W; ++w)
+						{
+							const uint64_t x = (E[k][w] ^ sg[w]) & valid[w];
+							nz |= a[k * W + w] = x ^ carry[w];
+							carry[w] &= x;
+						}
+						if (nz) live.push_back(k);
 					}
-					if (nz) live.push_back(k);
-				}
-				for (size_t i = 0; i < live.size(); ++i)
-					for (size_t j = i; j < live.size(); ++j)
+					for (size_t i = 0; i < live.size(); ++i)
+						for (size_t j = i; j < live.size(); ++j)
+						{
+							uint64_t c = 0;
+							for (int w = 0; w < W; ++w) c += __builtin_popcountll(a[live[i] * W + w] & a[live[j] * W + w]);
+							T.pair_ones[live[i] * K + live[j]] += c;
+						}
+					// the largest |e| of the block, from its top bit down, and the assignments that have it
+					uint64_t most[8];
+					std::copy(any, any + W, most);
+					std::fill(big.begin(), big.end(), 0);
+					for (size_t i = live.size(); i-- > 0;)
 					{
-						uint64_t c = 0;
-						for (int w = 0; w < W; ++w) c += __builtin_popcountll(a[live[i] * W + w] & a[live[j] * W + w]);
-						T.pair_ones[live[i] * K + live[j]] += c;
+						uint64_t t[8], nz = 0;
+						for (int w = 0; w < W; ++w) nz |= t[w] = most[w] & a[live[i] * W + w];
+						if (nz) std::copy(t, t + W, most), big[live[i] / 64] |= 1ull << (live[i] % 64);
 					}
-				// the largest |e| of the block, from its top bit down, and the assignments that have it
-				uint64_t most[8];
-				std::copy(any, any + W, most);
-				std::fill(big.begin(), big.end(), 0);
-				for (size_t i = live.size(); i-- > 0;)
-				{
-					uint64_t t[8], nz = 0;
-					for (int w = 0; w < W; ++w) nz |= t[w] = most[w] & a[live[i] * W + w];
-					if (nz) std::copy(t, t + W, most), big[live[i] / 64] |= 1ull << (live[i] % 64);
+					const bool more = std::lexicographical_compare(T.wce.rbegin(), T.wce.rend(), big.rbegin(), big.rend());
+					if (more) T.wce = big, T.wce_count = 0;
+					if (T.wce == big)
+						for (int w = 0; w < W; ++w) T.wce_count += __builtin_popcountll(most[w]);
 				}
-				const bool more = std::lexicographical_compare(T.wce.rbegin(), T.wce.rend(), big.rbegin(), big.rend());
-				if (more) T.wce = big, T.wce_count = 0;
-				if (T.wce == big)
-					for (int w = 0; w < W; ++w) T.wce_count += __builtin_popcountll(most[w]);
 			}
 			if (timed)
 			{
@@ -1992,6 +2294,11 @@ int main(int argc, char **argv)
 				T.t_all += secs(ta);
 			}
 		}
+#if defined(__x86_64__)
+		if (ds) ds->finish(), T.dsum = ds->sum, T.dprod = ds->prod;
+		if (ds8) ds8->finish(), T.dsum = ds8->sum, T.dprod = ds8->prod;
+		delete ds, delete ds8;
+#endif
 		std::free(V);
 	};
 
@@ -2005,13 +2312,16 @@ int main(int argc, char **argv)
 		for (std::thread &th : pool) th.join();
 	}
 	// the totals together: the counts add up, and the largest |e| keeps the count of the threads that reached it
-	std::vector<uint64_t> pair_ones((size_t)K * K, 0), wce(K / 64 + 1, 0);
+	std::vector<uint64_t> pair_ones((size_t)K * K, 0), wce(K / 64 + 1, 0), dsum, dprod;
 	uint64_t nonzero = 0, wce_count = 0;
 	double t_gates = 0, t_all = 0;
 	for (const Totals &T : totals)
 	{
 		nonzero += T.nonzero, t_gates += T.t_gates, t_all += T.t_all;
 		for (size_t i = 0; i < pair_ones.size(); ++i) pair_ones[i] += T.pair_ones[i];
+		if (dsum.size() < T.dsum.size()) dsum.resize(T.dsum.size(), 0), dprod.resize(T.dprod.size(), 0);
+		for (size_t i = 0; i < T.dsum.size(); ++i) dsum[i] += T.dsum[i];
+		for (size_t i = 0; i < T.dprod.size(); ++i) dprod[i] += T.dprod[i];
 		if (std::lexicographical_compare(wce.rbegin(), wce.rend(), T.wce.rbegin(), T.wce.rend())) wce = T.wce, wce_count = 0;
 		if (wce == T.wce) wce_count += T.wce_count;
 	}
@@ -2025,6 +2335,12 @@ int main(int argc, char **argv)
 			if (i == j) sum_abs.add(pair_ones[i * K + i], i);
 			sum_sq.add(pair_ones[i * K + j], i + j + (i != j)); // e^2 has each pair of bits twice
 		}
+	// with digits of seven bits: |e| is the sum of digit d times 2^(7d)
+	for (size_t d = 0, p = 0; d < dsum.size(); ++d)
+	{
+		sum_abs.add(dsum[d], 7 * d);
+		for (size_t f = d; f < dsum.size(); ++f, ++p) sum_sq.add(dprod[p], 7 * (d + f) + (d != f));
+	}
 	for (size_t i = 0; i < wce.size(); ++i) worst.add(wce[i], 64 * i);
 	errors.add(nonzero, 0), at_worst.add(wce_count, 0);
 	const double total = std::ldexp(1.0, n);

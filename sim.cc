@@ -2242,26 +2242,36 @@ static GpuCode gpu_code(const Mapped &mp, int loop_wanted)
 
 	// sm_61 for dp4a; the driver compiles it for the GPU it runs on
 	o << ".version 7.8\n.target sm_61\n.address_size 64\n"
-	  << ".visible .entry sim(.param .u64 cbegin, .param .u64 cend, .param .u64 recs)\n.maxntid 256, 1, 1\n{\n"
+	  << ".visible .entry sim(.param .u64 cbegin, .param .u64 cend, .param .u64 recs, .param .u64 best)\n.maxntid 256, 1, 1\n{\n"
 	  << "\t.reg .b32 %v<" << n + G << ">, %e<" << K << ">, %a<" << 8 * D << ">, %s<" << D << ">, %q<" << P << ">;\n"
-	  << "\t.reg .b32 %t, %y, %valid, %any, %eq, %above, %most, %carry, %j, %cnt, %lo, %hi, %wlo, %whi, %ones;\n"
+	  << "\t.reg .b32 %t, %y, %valid, %any, %eq, %above, %most, %carry, %j, %cnt, %lo, %hi, %wlo, %whi, %ones, %live, %lim;\n"
 	  << "\t.reg .u32 %th, %blk, %nblk;\n";
 	o << "\t.local .align 8 .b8 tot[" << 8 * acc.size() << "];\n"
-	  << "\t.reg .u64 %c, %cend, %stride, %recs, %x, %z, %sum, %nz, %wce, %wcc;\n\t.reg .pred %p, %lane0;\n"
-	  << "\tld.param.u64 %c, [cbegin];\n\tld.param.u64 %cend, [cend];\n\tld.param.u64 %recs, [recs];\n"
-	  << "\tcvta.to.global.u64 %recs, %recs;\n"
+	  << "\t.reg .u64 %c, %cend, %stride, %recs, %x, %z, %sum, %nz, %wce, %wcc, %best;\n\t.reg .pred %p, %lane0, %l<" << D << ">;\n"
+	  << "\tld.param.u64 %c, [cbegin];\n\tld.param.u64 %cend, [cend];\n\tld.param.u64 %recs, [recs];\n\tld.param.u64 %best, [best];\n"
+	  << "\tcvta.to.global.u64 %recs, %recs;\n\tcvta.to.global.u64 %best, %best;\n"
 	  << "\tmov.u32 %blk, %ctaid.x;\n\tmov.u32 %th, %tid.x;\n\tmov.u32 %nblk, %nctaid.x;\n"
 	  << "\tmul.wide.u32 %x, %blk, 256;\n\tcvt.u64.u32 %z, %th;\n\tadd.u64 %x, %x, %z;\n\tadd.u64 %c, %c, %x;\n"
 	  << "\tmul.wide.u32 %stride, %nblk, 256;\n\tmov.u64 %nz, 0;\n\tmov.u64 %wcc, 0;\n";
 	for (size_t i = 0; i < acc.size(); ++i) o << "\tmov.u32 " << acc[i] << ", 0;\n\tst.local.u64 [tot+" << 8 * i << "], 0;\n";
-	o << "\tmov.b32 %wlo, 0;\n\tmov.b32 %whi, 0;\n\tmov.u32 %cnt, 0;\n";
+	o << "\tmov.b32 %wlo, 0;\n\tmov.b32 %whi, 0;\n\tmov.u32 %cnt, 0;\n\tmov.b32 %lim, 0;\n";
 	o << "\tmov.b32 %ones, 0x01010101;\n";
 	const char *pattern[5] = {"0xAAAAAAAA", "0xCCCCCCCC", "0xF0F0F0F0", "0xFF00FF00", "0xFFFF0000"};
 	for (int i = 0; i < lanes; ++i) o << "\tmov.b32 " << v(i) << ", " << pattern[i] << ";\n";
 	o << "\tmov.b32 %valid, " << (n >= 5 ? -1 : (int)((1ull << (1 << n)) - 1)) << ";\n";
 
-	// a chunk: its inputs and what depends on no other
-	o << "CHUNK:\n\tsetp.ge.u64 %p, %c, %cend;\n\t@%p bra FIN;\n";
+	// lim: 2^ the digit of the top bit of the largest |e| (wlo, whi), held in x
+	auto limit = [&]() {
+		o << "\tclz.b64 %t, %x;\n\tsub.u32 %t, 63, %t;\n\tshr.u32 %t, %t, 3;\n\tmov.b32 %lim, 1;\n\tshl.b32 %lim, %lim, %t;\n";
+	};
+	// a chunk: its inputs and what depends on no other. And the largest |e| that a thread of the GPU
+	// has met (best), if larger than this thread's, becomes its own, of no lanes yet: its lanes and
+	// those above it are then counted here, and the others skip the comparison (below)
+	o << "CHUNK:\n\tsetp.ge.u64 %p, %c, %cend;\n\t@%p bra FIN;\n"
+	  << "\tld.volatile.global.u64 %x, [%best];\n\tmov.b64 %z, {%wlo, %whi};\n\tsetp.le.u64 %p, %x, %z;\n\t@%p bra OWN;\n"
+	  << "\tmov.b64 {%wlo, %whi}, %x;\n\tmov.u64 %wcc, 0;\n";
+	limit();
+	o << "OWN:\n";
 	for (int q = L; q < no; ++q)
 		o << "\tshr.u64 %x, %c, " << q - L << ";\n\tcvt.u32.u64 %t, %x;\n\tand.b32 %t, %t, 1;\n\tneg.s32 " << v(at[q]) << ", %t;\n";
 	gates(by_level[L]);
@@ -2295,10 +2305,23 @@ static GpuCode gpu_code(const Mapped &mp, int loop_wanted)
 		o << "\txor.b32 %a" << k << ", %t, %carry;\n\tand.b32 %carry, %carry, %t;\n";
 	}
 	for (int k = K; k < 8 * D; ++k) o << "\tmov.b32 %a" << k << ", 0;\n"; // the transposes below leave them changed
+	// The digits of eight bits of |e| that are not 0 in all the lanes of the word: l<d>, and bit d of live
+	// (only the bits of |e|, not the zeros above them; and with or, as ptxas 13.3 at level 4 crashes on these
+	// ors written as lop3, which it makes of them anyway)
+	o << "\tmov.b32 %live, 0;\n";
+	for (int d = 0; d < D; ++d)
+	{
+		o << "\tmov.b32 %t, %a" << 8 * d << ";\n";
+		for (int k = 8 * d + 1; k < std::min(8 * d + 8, K); ++k) o << "\tor.b32 %t, %t, %a" << k << ";\n";
+		o << "\tsetp.ne.b32 %l" << d << ", %t, 0;\n\tselp.b32 %t, " << (1 << d) << ", 0, %l" << d << ";\n\tor.b32 %live, %live, %t;\n";
+	}
 	// The largest |e|, against the largest so far (wlo, whi), from the top bit down: eq
 	// are the lanes equal to it so far, above those with a 1 where it has a 0. Few
 	// words have a lane above it, and those find the new largest and its lanes.
+	// Most words have no lane with a digit as high as the top one of the largest, below which
+	// all their lanes are, and skip it: lim is 2^ that digit, so then live < lim (lim is 0 at the start)
 	auto whalf = [](int k) { return k < 32 ? "%wlo" : "%whi"; };
+	o << "\tsetp.lt.u32 %p, %live, %lim;\n\t@%p bra DIGITS;\n";
 	o << "\tmov.b32 %eq, %any;\n\tmov.b32 %above, 0;\n";
 	for (int k = K - 1; k >= 0; --k)
 	{
@@ -2312,10 +2335,20 @@ static GpuCode gpu_code(const Mapped &mp, int loop_wanted)
 	for (int k = K - 1; k >= 0; --k)
 		o << "\tand.b32 %t, %most, %a" << k << ";\n\tsetp.ne.b32 %p, %t, 0;\n\t@%p or.b32 " << whalf(k) << ", " << whalf(k) << ", " << (1u << (k % 32))
 		  << ";\n\t@%p mov.b32 %most, %t;\n";
-	o << "\tpopc.b32 %t, %most;\n\tcvt.u64.u32 %wcc, %t;\nDIGITS:\n";
+	o << "\tpopc.b32 %t, %most;\n\tcvt.u64.u32 %wcc, %t;\n\tmov.b64 %x, {%wlo, %whi};\n\tatom.global.max.u64 %z, [%best], %x;\n";
+	limit();
+	o << "DIGITS:\n";
 	// the digits: a[8d + i] is bit 8d + i of |e|, and after the transpose byte c of it is digit d of lane 8c + i
+	// A digit that is 0 in all the lanes of the word (the high digits, on most words of a multiplier)
+	// is not transposed and adds nothing. Digit d is transposed, and then its sum and its products
+	// with the digits f <= d that are not 0 are added
 	const unsigned mask[3] = {0x0F0F0F0F, 0x33333333, 0x55555555};
+	std::vector<std::vector<int>> pair(D, std::vector<int>(D));
+	for (int d = 0, p = 0; d < D; ++d)
+		for (int f = d; f < D; ++f, ++p) pair[d][f] = p;
 	for (int d = 0; d < D; ++d)
+	{
+		o << "\t@!%l" << d << " bra DEAD" << d << ";\n";
 		for (int s = 0, j = 4; j; j >>= 1, ++s)
 			for (int k = 0; k < 8; ++k)
 				if (!(k & j))
@@ -2325,11 +2358,15 @@ static GpuCode gpu_code(const Mapped &mp, int loop_wanted)
 					lop("%t", "%t", rj, "%y", (A ^ B) & Cc);
 					o << "\txor.b32 " << rj << ", " << rj << ", %t;\n\tshl.b32 %t, %t, " << j << ";\n\txor.b32 " << rk << ", " << rk << ", %t;\n";
 				}
-	for (int d = 0, p = 0; d < D; ++d)
-	{
 		for (int i = 0; i < 8; ++i) o << "\tdp4a.u32.u32 %s" << d << ", %a" << 8 * d + i << ", %ones, %s" << d << ";\n";
-		for (int f = d; f < D; ++f, ++p)
-			for (int i = 0; i < 8; ++i) o << "\tdp4a.u32.u32 %q" << p << ", %a" << 8 * d + i << ", %a" << 8 * f + i << ", %q" << p << ";\n";
+		for (int f = 0; f <= d; ++f)
+		{
+			const int p = pair[f][d];
+			if (f < d) o << "\t@!%l" << f << " bra PAIR" << p << ";\n";
+			for (int i = 0; i < 8; ++i) o << "\tdp4a.u32.u32 %q" << p << ", %a" << 8 * f + i << ", %a" << 8 * d + i << ", %q" << p << ";\n";
+			if (f < d) o << "PAIR" << p << ":\n";
+		}
+		o << "DEAD" << d << ":\n";
 	}
 	// cnt counts the words across the chunks, for the flushes
 	o << "NEXT:\n\tadd.u32 %j, %j, 1;\n\tadd.u32 %cnt, %cnt, 1;\n\tand.b32 %t, %cnt, 1023;\n\tsetp.ne.u32 %p, %t, 0;\n\t@%p bra NOFLUSH;\n";
@@ -2389,6 +2426,7 @@ struct Cuda
 	R (*cuMemAlloc)(Ptr *, size_t);
 	R (*cuMemFree)(Ptr);
 	R (*cuMemcpyDtoH)(void *, Ptr, size_t);
+	R (*cuMemcpyHtoD)(Ptr, const void *, size_t);
 	R (*cuLaunchKernel)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
 	template <class F> bool get(F &f, const char *name) { return (f = (F)dlsym(lib, name)) != nullptr; }
 	bool open()
@@ -2400,7 +2438,7 @@ struct Cuda
 			   get(cuCtxSynchronize, "cuCtxSynchronize") && get(cuLinkCreate, "cuLinkCreate_v2") && get(cuLinkAddData, "cuLinkAddData_v2") &&
 			   get(cuLinkComplete, "cuLinkComplete") && get(cuLinkDestroy, "cuLinkDestroy") && get(cuModuleLoadData, "cuModuleLoadData") &&
 			   get(cuModuleGetFunction, "cuModuleGetFunction") && get(cuMemAlloc, "cuMemAlloc_v2") && get(cuMemFree, "cuMemFree_v2") &&
-			   get(cuMemcpyDtoH, "cuMemcpyDtoH_v2") && get(cuLaunchKernel, "cuLaunchKernel") && !cuInit(0);
+			   get(cuMemcpyDtoH, "cuMemcpyDtoH_v2") && get(cuMemcpyHtoD, "cuMemcpyHtoD_v2") && get(cuLaunchKernel, "cuLaunchKernel") && !cuInit(0);
 	}
 };
 
@@ -2502,7 +2540,7 @@ static void gpu_run(const GpuCode &C, int ngpu, int opt, uint64_t chunks, GpuTot
 
 	// chunks [b, e) on each GPU, its records summed into out
 	const unsigned threads = 256;
-	std::vector<Cuda::Ptr> recs(ngpu, 0);
+	std::vector<Cuda::Ptr> recs(ngpu, 0), best(ngpu, 0);
 	std::vector<size_t> held(ngpu, 0);
 	const int D = C.digits, P = D * (D + 1) / 2;
 	auto launch = [&](const std::vector<void *> &fn, int gpus, uint64_t begin, uint64_t end, GpuTotals &out) {
@@ -2519,7 +2557,10 @@ static void gpu_run(const GpuCode &C, int ngpu, int opt, uint64_t chunks, GpuTot
 				if (cu.cuMemAlloc(&recs[g], bytes)) die("SIM_GPU: out of GPU memory");
 				held[g] = bytes;
 			}
-			void *args[3] = {&b, &e, &recs[g]};
+			// best starts at the largest |e| of out: met in its assignments, and counted there
+			if (!best[g] && cu.cuMemAlloc(&best[g], 8)) die("SIM_GPU: out of GPU memory");
+			cu.cuMemcpyHtoD(best[g], &out.wce, 8);
+			void *args[4] = {&b, &e, &recs[g], &best[g]};
 			if (cu.cuLaunchKernel(fn[g], grid[g], 1, 1, threads, 1, 1, 0, nullptr, args, nullptr)) die("SIM_GPU: the kernel does not start");
 		}
 		if (out.dsum.empty()) out.dsum.assign(D, Big()), out.dprod.assign(P, Big());
@@ -2607,7 +2648,7 @@ static void gpu_run(const GpuCode &C, int ngpu, int opt, uint64_t chunks, GpuTot
 	else snprintf(note, sizeof note, "level 0 (level %d %s)", opt, fast.empty() && got.empty() ? "not ready in time" : "not used");
 	levels = note;
 	for (int g = 0; g < ngpu; ++g)
-		if (recs[g]) cu.cuCtxSetCurrent(ctx[g]), cu.cuMemFree(recs[g]);
+		if (recs[g]) cu.cuCtxSetCurrent(ctx[g]), cu.cuMemFree(recs[g]), cu.cuMemFree(best[g]);
 }
 
 int main(int argc, char **argv)

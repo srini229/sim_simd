@@ -1424,8 +1424,9 @@ struct DigitSums
 	uint64_t *mem;					 // registers: a[K], D[8 ND], s32[NP], d64[ND]
 	std::vector<uint64_t> sum, prod; // the totals of a digit and of a pair, after finish()
 	uint32_t pending = 0;			 // blocks in s32 since the last flush
+	std::vector<char> live;			 // the digits not 0 on every assignment of a block
 
-	explicit DigitSums(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0)
+	explicit DigitSums(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0), live(ND, 0)
 	{
 		const size_t bytes = (size_t)(K + 9 * ND + NP) * 32;
 		mem = (uint64_t *)std::aligned_alloc(32, bytes);
@@ -1484,11 +1485,19 @@ struct DigitSums
 			a[k] = _mm256_xor_si256(x, carry);
 			carry = _mm256_and_si256(carry, x);
 		}
+		// the digits that are not 0 on every assignment of the block: only they are transposed and summed
+		for (int d = 0; d < ND; ++d)
+		{
+			__m256i t = a[7 * d];
+			for (int k = 7 * d + 1; k < 7 * d + 7 && k < K; ++k) t = _mm256_or_si256(t, a[k]);
+			live[d] = !_mm256_testz_si256(t, t);
+		}
 		// the digits. The transpose puts the slice of byte j of a word at bit 7 - j, so byte 0 is the
 		// empty eighth slice and byte j is slice 7d + 7 - j. Byte p of the result is assignment p of the eight.
 		const __m256i ident = _mm256_set1_epi64x((long long)0x8040201008040201ull), one16 = _mm256_set1_epi16(1);
 		for (int d = 0; d < ND; ++d)
 		{
+			if (!live[d]) continue;
 			__m256i r[8], u[8], v[8];
 			r[0] = zero;
 			for (int j = 1; j < 8; ++j) r[j] = 7 * d + 7 - j < K ? a[7 * d + 7 - j] : zero;
@@ -1507,11 +1516,17 @@ struct DigitSums
 		int p = 0;
 		for (int d = 0; d < ND; ++d)
 		{
+			if (!live[d])
+			{
+				p += ND - d;
+				continue;
+			}
 			__m256i sd = d64[d];
 			for (int c = 0; c < 8; ++c) sd = _mm256_add_epi64(sd, _mm256_sad_epu8(D[d * 8 + c], zero));
 			d64[d] = sd;
 			for (int f = d; f < ND; ++f, ++p)
 			{
+				if (!live[f]) continue;
 				__m256i sp = s32[p];
 				for (int c = 0; c < 8; ++c) sp = _mm256_add_epi32(sp, _mm256_madd_epi16(_mm256_maddubs_epi16(D[d * 8 + c], D[f * 8 + c]), one16));
 				s32[p] = sp;
@@ -1566,8 +1581,9 @@ struct DigitSums8
 	uint64_t *mem;					 // registers: a[K], D[8 ND], s32[NP], d64[ND]
 	std::vector<uint64_t> sum, prod; // the totals of a digit and of a pair, after finish()
 	uint32_t pending = 0;			 // blocks in s32 since the last flush
+	std::vector<char> live;			 // the digits not 0 on every assignment of a block
 
-	explicit DigitSums8(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0)
+	explicit DigitSums8(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0), live(ND, 0)
 	{
 		const size_t bytes = (size_t)(K + 9 * ND + NP) * 64;
 		mem = (uint64_t *)std::aligned_alloc(64, bytes);
@@ -1623,10 +1639,18 @@ struct DigitSums8
 			a[k] = _mm512_xor_si512(x, carry);
 			carry = _mm512_and_si512(carry, x);
 		}
+		// the digits that are not 0 on every assignment of the block: only they are transposed and summed
+		for (int d = 0; d < ND; ++d)
+		{
+			__m512i t = a[7 * d];
+			for (int k = 7 * d + 1; k < 7 * d + 7 && k < K; ++k) t = _mm512_or_si512(t, a[k]);
+			live[d] = _mm512_test_epi64_mask(t, t) != 0;
+		}
 		// the digits: byte 0 of a word is the empty eighth slice and byte j is slice 7d + 7 - j, as on AVX2
 		const __m512i ident = _mm512_set1_epi64((long long)0x8040201008040201ull), one16 = _mm512_set1_epi16(1);
 		for (int d = 0; d < ND; ++d)
 		{
+			if (!live[d]) continue;
 			__m512i r[8], u[8], v[8];
 			r[0] = zero;
 			for (int j = 1; j < 8; ++j) r[j] = 7 * d + 7 - j < K ? a[7 * d + 7 - j] : zero;
@@ -1645,11 +1669,17 @@ struct DigitSums8
 		int p = 0;
 		for (int d = 0; d < ND; ++d)
 		{
+			if (!live[d])
+			{
+				p += ND - d;
+				continue;
+			}
 			__m512i sd = d64[d];
 			for (int c = 0; c < 8; ++c) sd = _mm512_add_epi64(sd, _mm512_sad_epu8(D[d * 8 + c], zero));
 			d64[d] = sd;
 			for (int f = d; f < ND; ++f, ++p)
 			{
+				if (!live[f]) continue;
 				__m512i sp = s32[p];
 				for (int c = 0; c < 8; ++c) sp = _mm512_add_epi32(sp, _mm512_madd_epi16(_mm512_maddubs_epi16(D[d * 8 + c], D[f * 8 + c]), one16));
 				s32[p] = sp;

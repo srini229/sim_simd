@@ -473,8 +473,8 @@ neither the error rate nor the mean error distance of this pair.
 SIM_THREADS=8 ./sim examples/mult20.cnf
 ```
 
-`mult20.cnf` has 40 inputs, which is the most that `sim` enumerates. Its
-`2^40` assignments are 256 times those of `mult16`:
+`mult20.cnf` has 40 inputs (`sim` enumerates up to 48). Its `2^40`
+assignments are 256 times those of `mult16`:
 
 ```
 $ ./sim examples/mult20.cnf
@@ -590,7 +590,7 @@ python3 suites/vacsem.py VACSEM mult8 add16   # or chosen benchmarks
   counts. A pair that is already in the file is not run again.
 - A pair whose miter keeps more than 32 inputs is listed as skipped. The
   18 folders hold 284 pairs, and ten pairs of `i2c` are skipped.
-  `MAX_INPUTS=<n>` changes the limit; `sim` itself stops at 40.
+  `MAX_INPUTS=<n>` changes the limit; `sim` itself stops at 48.
 - The settings of Section 4 apply, for example
   `SIM_THREADS=8 python3 suites/vacsem.py VACSEM`.
 - The miters are kept in `work/vacsem/<benchmark>/`.
@@ -795,7 +795,7 @@ the machine has it.
 
 ## 10. Limits
 
-- At most 40 inputs are enumerated. A run of 32 inputs takes seconds, and
+- At most 48 inputs are enumerated. A run of 32 inputs takes seconds, and
   each further input doubles it. Up to 40 inputs remain practical, at
   minutes on one core.
 - All five metrics are computed on every run.

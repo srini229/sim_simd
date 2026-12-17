@@ -9,6 +9,8 @@
 #                python3, and the GNU assembler to compare the bytes); SIM=<path> checks another build
 # make fuzz      random circuits against the reference of gen.py (needs python3);
 #                N=<count> and SEED=<seed> choose how many and which
+# make gpu       runs every case on NVIDIA GPUs with SIM_GPU, under six settings (see gpu.sh; needs a GPU
+#                and its driver)
 # make regen     writes cases/ and expected again with gen.py (needs python3)
 SIM = ../sim
 CXX ?= g++
@@ -43,10 +45,13 @@ listing: $(SIM)
 fuzz: $(SIM)
 	python3 gen.py --fuzz $(N) $(if $(SEED),--seed $(SEED)) --sim $(SIM)
 
+gpu: $(SIM)
+	@sh gpu.sh $(SIM)
+
 regen:
 	python3 gen.py
 
 $(SIM): ../sim.cc
 	$(MAKE) --no-print-directory -C .. sim
 
-.PHONY: test variants listing fuzz regen
+.PHONY: test variants listing fuzz gpu regen

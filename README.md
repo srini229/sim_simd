@@ -291,15 +291,19 @@ counts: nonzero 104673212025  sum_abs 4960790353893392384  sum_sq 20768489079987
 **The compiler.** In CUDA 13.3 (driver 610.57), the driver's compiler has
 two faults at its optimisation levels above 0: it miscompiles some `lop3`
 and it can crash. NVIDIA has confirmed both and reports them fixed in CUDA
-13.6; the runs of this page are from 13.3. On a large circuit the compiler
-also takes longer than the run. So the kernel compiled at level 0 starts
-the run at once, and a second process compiles it at level 4 meanwhile.
-When that kernel is ready, both run a sample of `2^21` assignments. If
-their counts agree, the kernel of level 4 runs what is left; if not, `sim`
-says so and stays with level 0. The third line of the output says which
-kernel ran. With CUDA 13.3 the comparison is needed: on the unit test
-`sign_only` and on three adders of EvoApproxLib (Section 8), the kernel of
-level 4 gives 0 for the sums of `|e|` and `e^2`.
+13.6. The `ptxas` of the CUDA 13.5 toolkit already compiles the first case
+right, and still crashes on the second. `sim` uses the compiler of the
+driver, not that of a toolkit, and the runs of this page are with the driver
+of CUDA 13.3. On a large circuit the compiler also takes longer than the
+run. So the kernel compiled at level 0 starts the run at once, and a second
+process compiles it at level 4 meanwhile. When that kernel is ready, both
+run a sample of `2^21` assignments. If their counts agree, the kernel of
+level 4 runs what is left; if not, `sim` says so and stays with level 0. The
+third line of the output says which kernel ran. With CUDA 13.3 the
+comparison is needed: on the unit test `sign_only` and on three adders of
+EvoApproxLib (Section 8), the kernel of level 4 gives 0 for the sums of
+`|e|` and `e^2`. It is the first fault: the `ptxas` of CUDA 13.5 compiles
+these four kernels right.
 
 | Variable | Effect |
 |---|---|
@@ -807,6 +811,7 @@ make test       # 55 circuits under ten settings, and 37 bad inputs
 make test-all   # the same, and once more on three other builds of sim.cc
 make listing    # the assembly file of --asm, on the same circuits (needs python3)
 make fuzz       # 300 random circuits against a reference (needs python3)
+make test-gpu   # the 55 circuits on NVIDIA GPUs under six settings (needs a GPU)
 ```
 
 `tests/` holds the unit tests. `make test` needs only `sim` and a shell, and
@@ -908,12 +913,30 @@ print in the assembly file. On an AVX-512 machine they run the code for
 AVX-512, so the two machines together leave out only the code for NEON. The
 same tests run that code on an AArch64 machine.
 
-**GPUs.** None of these tests runs `SIM_GPU`, and GitHub has no GPU. The
-GPU code was checked by hand on two RTX A5000. The 52 cases with at most 64
-error bits give the expected counts under five settings of `SIM_GPU`,
-`SIM_GPU_WAIT`, `SIM_GPU_OPT` and `SIM_GPU_LOOP`, which is 260 runs. The 796
-miters of Sections 7 and 8 with at most 64 error bits give the counts of the
-processor on one GPU and on two.
+**GPUs.** `make test-gpu` needs an NVIDIA GPU and its driver, and fails
+where there is none. GitHub has no GPU, so no job runs it. It runs
+`tests/gpu.sh` and then two examples. `gpu.sh` runs the 55 cases under six
+settings of `SIM_GPU`, `SIM_GPU_WAIT`, `SIM_GPU_OPT` and `SIM_GPU_LOOP`,
+which is 330 runs, each compiling its own kernel (`CUDA_CACHE_DISABLE=1`).
+The 52 cases with at most 64 error bits must give the expected counts, and
+the other three must be refused. It then checks that the settings reached
+what they are for, that `SIM_GPU_PTX` writes the kernel, and that `--asm`
+is refused. On two RTX A5000 it takes three minutes and ends with
+
+```
+330 runs of 55 cases, 3 of them refused for more than 64 error bits, all as expected (2 x NVIDIA RTX A5000)
+ptxas: in 4 runs sim left the kernel of the level asked for, and ran that of level 0:
+      SIM_GPU=2 sim cases/sign_only.cnf: the kernel compiled at level 4 disagrees with level 0 on a sample: ptxas miscompiled it
+      ...
+```
+
+The last lines are not failures. In those runs `sim` found the kernel of
+the compiler wrong, ran the kernel of level 0, and gave the right counts
+(Section 4). They list what the compiler of this driver gets wrong. The two
+examples are `mult16` on one GPU and `mult20` on two, where the kernel of
+level 4 takes over during the run. Beyond these, the 796 miters of Sections
+7 and 8 with at most 64 error bits were run by hand: they give the counts
+of the processor on one GPU and on two.
 
 **On GitHub.** `.github/workflows/check.yml` runs on each push to `main`
 and on each pull request, unless only `.md` files changed. It has four

@@ -23,14 +23,16 @@ builds the simulator one piece at a time:
   runs only in the blocks where one of those inputs changes (Section 4).
 
 On one core of an AMD Ryzen 9 7900X, the `2^32` assignments of a pair of
-16-bit multipliers take 1.5 s with AVX-512.
+16-bit multipliers take 1.2 s with AVX-512. The `2^40` assignments of a
+pair of 20-bit multipliers take 27 s on its 24 threads, and 3.3 s on two
+NVIDIA RTX A5000 GPUs (`SIM_GPU`, Section 4).
 
 Contents of this page:
 
 1. [Compile](#1-compile)
 2. [Run](#2-run)
 3. [Input formats](#3-input-formats)
-4. [The cache and threads](#4-the-cache-and-threads)
+4. [The cache, threads and GPUs](#4-the-cache-threads-and-gpus)
 5. [Examples](#5-examples)
 6. [A miter from two circuits](#6-a-miter-from-two-circuits)
 7. [The VACSEM benchmark suite](#7-the-vacsem-benchmark-suite)
@@ -87,6 +89,9 @@ The lines are, in order:
    rest goes to the metrics.
 5. The metrics as ratios.
 6. The same as exact integers over all `2^n` assignments.
+
+A long run prints one more line, after the first: the inputs that it put
+inside a register (Section 4).
 
 The outputs of the miter are the bits of the error `e`, least significant
 first. For an exact circuit `C` and an approximate one `C'`, the error is
@@ -194,7 +199,7 @@ GATE maj3 1 O=a*b+a*c+b*c;
 `!` or a trailing `'` is not, `*` or `&` is and, `+` or `|` is or, and `^`
 is xor. A cell may have up to six inputs.
 
-## 4. The cache and threads
+## 4. The cache, threads and GPUs
 
 The blocks are visited in order, so the inputs that select a block change
 like the bits of a counter. The low ones change often, and the high ones
@@ -230,10 +235,18 @@ inside a register: inputs 13 to 21, the cheapest of 32 choices in a trial of 512
 ```
 
 The estimate is rough, so the first inputs of the file stay unless another
-choice is cheaper by 3%. On the 20-bit multiplier pair, with AVX-512 on the
-24 threads of a Ryzen 9 7900X, the trial takes 11 ms and the run 26.3 s in
-place of 31.9 s. A short run has no trial: the inputs inside are then the
-first ones of the file, as with `SIM_INSIDE=0`.
+choice is cheaper by 3%. A short run has no trial: the inputs inside are
+then the first ones of the file, as with `SIM_INSIDE=0`. What the trial
+gains depends on the miter. These are the examples of Section 5 with
+AVX-512 on a Ryzen 9 7900X, where the trial itself takes 11 ms on `mult20`:
+
+| Run | First inputs of the file (`SIM_INSIDE=0`) | Chosen by the trial |
+|---|---|---|
+| `add16`, one thread | 0.54 s | 0.41 s |
+| `mult16`, one thread | 1.18 s | 1.17 s |
+| `log2`, one thread | 39.3 s | 38.6 s |
+| `mult20`, one thread | 370 s | 316 s |
+| `mult20`, 24 threads | 32.7 s | 26.8 s |
 
 ```sh
 SIM_THREADS=8 ./sim examples/mult16.cnf
@@ -243,6 +256,78 @@ The blocks are independent of each other. Thread `k` of `t` takes the
 `k`-th share of them. Each thread has its own values and its own totals, and
 the totals are added at the end. A run that fits in one block uses one
 thread.
+
+### On NVIDIA GPUs
+
+```sh
+SIM_GPU=2 ./sim examples/mult20.cnf     # on up to two GPUs
+```
+
+With `SIM_GPU=<g>` the enumeration runs on up to `g` NVIDIA GPUs and not on
+the processor. `sim` writes the gates and the metrics as one kernel in PTX,
+the assembly language of these GPUs, and the CUDA driver compiles it. The
+driver's library `libcuda.so.1` is opened when the run starts, so `sim` is
+built as before and needs no CUDA toolkit.
+
+- A gate instruction is `lop3`, any function of three words of 32 bits. The
+  cover is therefore that of AVX-512, and a word holds 32 assignments.
+- Each thread of a GPU counts through 16 words in a loop. The groups of the
+  cache apply inside this loop, and the values stay in registers from word
+  to word. There are no tables.
+- The words are split evenly between the GPUs.
+- The counts are those of the processor. At most 64 error bits are counted.
+- `SIM_THREADS`, `SIM_CACHE`, `SIM_INSIDE` and `--asm` are for the
+  processor only.
+
+```
+$ SIM_GPU=2 ./sim examples/mult20.cnf
+inputs 40 (40 enumerated), error bits 41, ANDs 3011
+GPU: 2 x NVIDIA RTX A5000: 1816 lop3 for the gates, 32 assignments a word, 16 words a thread; 22% of the instructions a word by the schedule
+setup 0.760 s, of it compiling 0.749 s; simulated in 2.3622 s, the kernel compiled at level 0 for 2% of it, then level 4
+wce 4295016712  pwce 2.229171514e-09  pe 0.09519973175  mae 4511812.543  mse 1.888883078e+16
+counts: nonzero 104673212025  sum_abs 4960790353893392384  sum_sq 20768489079987855851140415488  wce_count 2451
+```
+
+**The compiler.** In CUDA 13.3 (driver 610.57), the driver's compiler has
+two faults at its optimisation levels above 0: it miscompiles some `lop3`
+and it can crash. NVIDIA has confirmed both and reports them fixed in CUDA
+13.6; the runs of this page are from 13.3. On a large circuit the compiler
+also takes longer than the run. So the kernel compiled at level 0 starts
+the run at once, and a second process compiles it at level 4 meanwhile.
+When that kernel is ready, both run a sample of `2^21` assignments. If
+their counts agree, the kernel of level 4 runs what is left; if not, `sim`
+says so and stays with level 0. The third line of the output says which
+kernel ran. With CUDA 13.3 the comparison is needed: on the unit test
+`sign_only` and on three adders of EvoApproxLib (Section 8), the kernel of
+level 4 gives 0 for the sums of `|e|` and `e^2`.
+
+| Variable | Effect |
+|---|---|
+| `SIM_GPU=<g>` | runs on up to `g` GPUs |
+| `SIM_GPU_OPT=<l>` | the level of the second compilation (default 4; `0`: level 0 only) |
+| `SIM_GPU_WAIT=1` | waits for the second compilation before the run starts |
+| `SIM_GPU_CHECK=0` | leaves out the comparison of the two kernels |
+| `SIM_GPU_LOOP=<q>` | `2^q` words a thread (default 4) |
+| `SIM_GPU_PTX=<file>` | also writes the kernel to a file |
+
+**Times.** These are the examples of Section 5 on NVIDIA RTX A5000 GPUs,
+as whole runs and, in brackets, the enumeration alone. The driver's cache
+of compiled kernels was off (`CUDA_CACHE_DISABLE=1`).
+
+| Run | One GPU | Two GPUs | 24 threads of a Ryzen 9 7900X, AVX-512 |
+|---|---|---|---|
+| `add16` | 0.7 s (0.04 s) | 0.7 s (0.007 s) | 0.04 s |
+| `mult16` | 0.9 s (0.11 s) | 0.9 s (0.012 s) | 0.10 s |
+| `log2` | 18 s (7.6 s) | 14 s (3.8 s) | 4.1 s |
+| `mult20` | 5.6 s (4.7 s) | 3.3 s (2.4 s) | 27 s |
+
+The GPUs are in a machine with a Xeon Silver 4514Y, which compiles the
+kernels. On `add16` and `mult16` nearly all of the run is this compiling,
+0.6 s or more. On `mult20` two GPUs are eight times as fast as the 24
+threads. On `log2` they lose: its kernel has 36 000 `lop3` and takes 9.6 s
+to compile at level 0 and 28 s at level 4, so the whole run is at level 0.
+With `SIM_GPU_WAIT=1` the enumeration of `log2` takes 2.0 s, but the run
+31 s.
 
 ## 5. Examples
 
@@ -269,17 +354,22 @@ or `make log2` and `make mult20` run one of them. Every run is checked
 against its counts. `jit_min.c` is not an input of `sim` but a C program of
 its own, at the end of this section.
 
-| Run | One thread, AVX2 | One thread, AVX-512 |
-|---|---|---|
-| `add16` | 1.0 s | 0.6 s |
-| `mult16` | 1.7 s | 1.5 s |
-| `log2` | 63 s | 39 s |
-| `mult20` | 9 minutes | 8 minutes |
+| Run | One thread, AVX2 | One thread, AVX-512 | 24 threads, AVX-512 | Two GPUs |
+|---|---|---|---|---|
+| `add16` | 0.7 s | 0.4 s | 0.04 s | 0.7 s |
+| `mult16` | 1.5 s | 1.2 s | 0.10 s | 0.9 s |
+| `log2` | 61 s | 39 s | 4.1 s | 14 s |
+| `mult20` | 6.5 minutes | 5.3 minutes | 27 s | 3.3 s |
 
-These times are from one core of an AMD Ryzen 9 7900X. The AVX2 times and
-the outputs shown below are from a build with `-DNO_AVX512` (Section 1).
-`SIM_THREADS=<t>` in front of `make` shortens them, as in
-`SIM_THREADS=8 make long`.
+The times on the processor are from an AMD Ryzen 9 7900X, which has 12
+cores and 24 threads. The AVX2 times and the outputs shown below are from a
+build with `-DNO_AVX512` (Section 1). `SIM_THREADS=<t>` in front of `make`
+shortens the runs, as in `SIM_THREADS=8 make long`.
+
+The times on GPUs are whole runs with `SIM_GPU=2` on two NVIDIA RTX A5000
+(Section 4). Most of such a run is the compiling of the kernel: the
+enumeration alone takes 0.007 s, 0.012 s, 3.8 s and 2.4 s. Against the 24
+threads, the GPUs gain only on `mult20`.
 
 ### orand: f = (a | b) & (c | d)
 
@@ -419,8 +509,10 @@ counts: nonzero 3864985600  sum_abs 205621559296  sum_sq 17592186044416  wce_cou
 
 The netlist is not synthesised, so all 32 inputs are enumerated. This miter
 is small, and most of the time goes to the metrics. The cache therefore
-gains little here: with AVX2 the run takes 0.97 s with the cache and
-0.92 s without it, and with AVX-512 0.60 s and 0.64 s.
+gains little here: with AVX2 the run takes 0.70 s with the cache and
+0.74 s without it, and with AVX-512 0.41 s and 0.48 s. The inputs inside a
+register (Section 4) matter more. With the first inputs of the file there,
+as `SIM_INSIDE=0` has it, the run takes 0.97 s and 0.54 s.
 
 `examples/loa.py <n> <k>` writes such a miter for an `n`-bit adder with `k`
 approximate bits. `add3.v` is `loa.py 3 2`, and `add16.v` is `loa.py 16 8`.
@@ -439,16 +531,17 @@ miter has 32 inputs, 33 error bits and 1935 AND nodes:
 ```
 $ ./sim examples/mult16.cnf
 inputs 32 (32 enumerated), error bits 33, ANDs 1935
-AVX2: 1498 instructions for the gates, 620 loads, stores and copies, 15419 bytes of code, 256 assignments at a time
-23 groups, 0 of them with tables (0.0 MB); 33% of the instructions a block by the schedule; setup 0.003 s
-simulated in 1.719 s, 35% of it in the gates
+inside a register: inputs 24 to 31, the cheapest of 25 choices in a trial of 512 blocks each (the first 8 inputs: 1.18 times the cost)
+AVX2: 1498 instructions for the gates, 746 loads, stores and copies, 16722 bytes of code, 256 assignments at a time
+22 groups, 0 of them with tables (0.0 MB); 31% of the instructions a block by the schedule; setup 0.006 s
+simulated in 1.534 s, 39% of it in the gates
 wce 269521160  pwce 2.328306437e-10  pe 0.09940650617  mae 1580904.923  mse 4.222559745e+14
 counts: nonzero 426947693  sum_abs 6789934943830016  sum_sq 1813575601069384043331584  wce_count 1
 ```
 
 One input in `2^32` reaches the worst case. Here the gates take more than
-half of the run without the cache, and the cache saves nearly a third of
-the time: 1.7 s against 2.4 s. With AVX-512 it is 1.5 s against 2.4 s.
+half of the run without the cache, and the cache saves a third of the
+time: 1.5 s against 2.4 s. With AVX-512 it is 1.2 s against 2.1 s.
 
 The two circuits are from the benchmarks of
 [VACSEM](https://github.com/changmg/VACSEM) (MIT licence, copyright 2022
@@ -468,14 +561,15 @@ SIM_THREADS=8 ./sim examples/log2.cnf
 ```
 $ ./sim examples/log2.cnf
 inputs 32 (32 enumerated), error bits 33, ANDs 61056
-AVX2: 54687 instructions for the gates, 23566 loads, stores and copies, 516682 bytes of code, 256 assignments at a time
-22 groups, 0 of them with tables (0.0 MB); 67% of the instructions a block by the schedule; setup 0.083 s
-simulated in 63.073 s, 99% of it in the gates
+inside a register: inputs 15 to 22, the cheapest of 25 choices in a trial of 512 blocks each (the first 8 inputs: 1.04 times the cost)
+AVX2: 54687 instructions for the gates, 23879 loads, stores and copies, 520179 bytes of code, 256 assignments at a time
+23 groups, 0 of them with tables (0.0 MB); 65% of the instructions a block by the schedule; setup 0.197 s
+simulated in 61.156 s, 99% of it in the gates
 wce 945708606  pwce 2.328306437e-10  pe 0.007812661817  mae 3559195.07  mse 2.322278051e+15
 counts: nonzero 33555127  sum_abs 15286626425575103  sum_sq 9974108282759363064244933  wce_count 1
 ```
 
-Here the gates are nearly all of the run. The generated code is 517 kB,
+Here the gates are nearly all of the run. The generated code is 520 kB,
 which no longer fits the first-level cache of the processor, and the values
 no longer fit the registers. The cache of Section 4 helps less than on the
 multipliers: a block still runs two thirds of the instructions, because
@@ -489,7 +583,7 @@ neither the error rate nor the mean error distance of this pair.
 ### mult20: two 20-bit multipliers, 2^40 assignments
 
 ```sh
-./sim examples/mult20.cnf                   # 8 to 9 minutes
+./sim examples/mult20.cnf                   # 5 to 7 minutes
 SIM_THREADS=8 ./sim examples/mult20.cnf
 ```
 
@@ -499,9 +593,10 @@ assignments are 256 times those of `mult16`:
 ```
 $ ./sim examples/mult20.cnf
 inputs 40 (40 enumerated), error bits 41, ANDs 3011
-AVX2: 2316 instructions for the gates, 927 loads, stores and copies, 23587 bytes of code, 256 assignments at a time
-31 groups, 0 of them with tables (0.0 MB); 20% of the instructions a block by the schedule; setup 0.005 s
-simulated in 514.592 s, 28% of it in the gates
+inside a register: inputs 12 to 19, the cheapest of 33 choices in a trial of 512 blocks each (the first 8 inputs: 1.31 times the cost)
+AVX2: 2316 instructions for the gates, 1031 loads, stores and copies, 24515 bytes of code, 256 assignments at a time
+28 groups, 0 of them with tables (0.0 MB); 20% of the instructions a block by the schedule; setup 0.012 s
+simulated in 390.481 s, 36% of it in the gates
 wce 4295016712  pwce 2.229171514e-09  pe 0.09519973175  mae 4511812.543  mse 1.888883078e+16
 counts: nonzero 104673212025  sum_abs 4960790353893392384  sum_sq 20768489079987855851140415488  wce_count 2451
 ```
@@ -625,9 +720,18 @@ python3 miter.py $B/mult16-new.blif \
 ```
 
 On one core of an AMD Ryzen 9 7900X, the 274 miters take about four minutes
-to build. The enumeration then takes about 11 minutes with AVX2 and 7
-minutes with AVX-512 on one thread. Most of it goes to the ten pairs of
-`log2`, whose miters have up to 61 000 AND nodes.
+to build. The enumeration then takes 611 s with AVX2 and 397 s with AVX-512
+on one thread. Most of it, 540 s and 341 s, goes to the ten pairs of `log2`,
+whose miters have up to 61 000 AND nodes.
+
+**On GPUs.** `SIM_GPU=2` in front runs the pairs on two GPUs (Section 4).
+On two RTX A5000, 244 of the 274 pairs give the counts of the processor.
+The other 30, the 25 of `dec` and five of `i2c`, have an error of more than
+64 bits, and their rows say that they failed. The 244 runs take 309 s, but
+only 34 s of that is the enumeration: each run first compiles its kernel,
+which takes 0.6 s for a small miter and 8 s for one of `log2`. So only the
+ten pairs of `log2` gain, at 122 s in place of 341 s. The other 234 pairs
+take 187 s, against 56 s on one core with AVX-512.
 
 **VACSEM itself.** To compare with VACSEM's own results, build and run it
 as its README describes. It computes the error rate and the mean error
@@ -686,10 +790,14 @@ counts: nonzero 65021  sum_abs 280255426  sum_sq 1921544765440  wce_count 1
 and the C model that the library ships for this circuit gives the same
 four counts when it is run on all `2^16` inputs.
 
-On one core of the same machine, the 552 miters take a few minutes to build,
-and the enumeration takes about a minute and a half on one thread, with AVX2
-or with AVX-512. Nearly all of it goes to the 89 circuits of 32
-inputs.
+On one core of the same machine, the 552 miters take about three minutes to
+build, and the enumeration takes 84 s with AVX2 and 74 s with AVX-512 on
+one thread. Nearly all of it goes to the 89 circuits of 32 inputs.
+
+On two RTX A5000 (`SIM_GPU=2`), all 552 circuits give the same counts, but
+the runs take 410 s. The enumeration is 4 s of that, and the rest is the
+0.6 s that each run needs to compile its kernel. For miters of this size a
+GPU is a loss.
 
 ## 9. Tests
 
@@ -800,6 +908,13 @@ print in the assembly file. On an AVX-512 machine they run the code for
 AVX-512, so the two machines together leave out only the code for NEON. The
 same tests run that code on an AArch64 machine.
 
+**GPUs.** None of these tests runs `SIM_GPU`, and GitHub has no GPU. The
+GPU code was checked by hand on two RTX A5000. The 52 cases with at most 64
+error bits give the expected counts under five settings of `SIM_GPU`,
+`SIM_GPU_WAIT`, `SIM_GPU_OPT` and `SIM_GPU_LOOP`, which is 260 runs. The 796
+miters of Sections 7 and 8 with at most 64 error bits give the counts of the
+processor on one GPU and on two.
+
 **On GitHub.** `.github/workflows/check.yml` runs on each push to `main`
 and on each pull request, unless only `.md` files changed. It has four
 jobs:
@@ -821,6 +936,9 @@ the machine has it.
   each further input doubles it. Up to 40 inputs remain practical, at
   minutes on one core.
 - All five metrics are computed on every run.
+- On a GPU the error has at most 64 bits. Each run first compiles its
+  kernel, which takes 0.6 s or more, so a GPU gains only on a run that is
+  longer than that on the processor.
 - The miters are built on one thread, whatever `SIM_THREADS` is.
 - macOS on x86-64 has not been run. Linux on x86-64, Linux on AArch64 and
   macOS on Apple silicon are run on GitHub (section 9).

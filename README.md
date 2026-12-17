@@ -211,9 +211,29 @@ block runs about a third of the instructions.
 | `SIM_CACHE_MB=<m>` | the memory that tables of kept values may take (default 1024, `0` for none) |
 | `SIM_THREADS=<t>` | splits the blocks over `t` threads (default 1) |
 | `SIM_PAIRS=1` | takes the sums of `|e|` and `e^2` from the counts of pairs of error bits also on a processor with GFNI, where they come from digits of seven bits |
+| `SIM_INSIDE=<w>` | the inputs inside a register are input `w` and those after it (`0`: the first ones of the file; a negative `w`: always chosen by a trial) |
 
 The counts are the same with and without the cache, and for any number of
 threads.
+
+**The inputs inside a register.** Eight or nine of the inputs take all their
+values inside one register, and the others select the block. Which ones are
+inside changes no count, but it changes the time: a block without an error
+is skipped, and a digit of `|e|` that is 0 on a whole block costs nothing.
+Where the run is long enough to pay for it, `sim` first tries every run of
+consecutive inputs of the file on a sample of 512 blocks, estimates what a
+block would cost with each, and takes the cheapest. It then prints the
+choice:
+
+```
+inside a register: inputs 13 to 21, the cheapest of 32 choices in a trial of 512 blocks each (the first 9 inputs: 1.21 times the cost)
+```
+
+The estimate is rough, so the first inputs of the file stay unless another
+choice is cheaper by 3%. On the 20-bit multiplier pair, with AVX-512 on the
+24 threads of a Ryzen 9 7900X, the trial takes 11 ms and the run 26.3 s in
+place of 31.9 s. A short run has no trial: the inputs inside are then the
+first ones of the file, as with `SIM_INSIDE=0`.
 
 ```sh
 SIM_THREADS=8 ./sim examples/mult16.cnf
@@ -675,7 +695,7 @@ inputs.
 
 ```sh
 make check      # the seven small examples of Section 5
-make test       # 55 circuits under eight settings, and 37 bad inputs
+make test       # 55 circuits under ten settings, and 37 bad inputs
 make test-all   # the same, and once more on three other builds of sim.cc
 make listing    # the assembly file of --asm, on the same circuits (needs python3)
 make fuzz       # 300 random circuits against a reference (needs python3)
@@ -686,7 +706,7 @@ takes a few seconds. It ends with one line, or with a `FAIL` for each run
 that went wrong:
 
 ```
-440 runs of 55 cases and 37 bad inputs, all as expected (AVX2)
+550 runs of 55 cases and 37 bad inputs, all as expected (AVX2)
 ```
 
 **Where the expected results come from.** Not from `sim`. `tests/gen.py`
@@ -718,12 +738,14 @@ that `sim` reads. The files are in `tests/cases/` and the results in
 | `sign_gap`, `unsigned`, `holes` | `c n_outputs`, with and without a sign, and bits without a variable |
 | `syntax` | every form of Verilog and of genlib that `sim` reads, written by hand |
 
-**The settings.** `tests/run.sh` runs each case eight times: as it is, with
+**The settings.** `tests/run.sh` runs each case ten times: as it is, with
 `SIM_CACHE=0`, with `SIM_CACHE_MB=0` and `0.01`, on 2 and on 64 threads, on
-3 threads without the cache, and with `SIM_CACHE_SCHEDULE=2`. Every run must
-print the expected worst-case error and the four expected counts. Three
-more lines check that a table was used, that three threads ran, and that
-free inputs were left out.
+3 threads without the cache, with `SIM_CACHE_SCHEDULE=2`, with the trial of
+the inputs inside a register (`SIM_INSIDE=-1`), and with those inputs from
+input 3 on 2 threads. Every run must print the expected worst-case error
+and the four expected counts. Five more lines check that a table was used,
+that three threads ran, that free inputs were left out, that the trial ran,
+and that `SIM_INSIDE=3` took the inputs from input 3.
 
 **Bad inputs.** `tests/bad/` holds files that `sim` must refuse: a CNF
 that does not name its inputs, a gate of seven inputs, a Verilog file that

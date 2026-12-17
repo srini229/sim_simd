@@ -37,6 +37,9 @@
 // there are none); SIM_CACHE_SCHEDULE=1 prints the schedule (2: every instruction too).
 // SIM_PAIRS=1 takes the sums of |e| and e^2 from the counts of pairs of error
 // bits also on a processor with GFNI, where they come from digits of seven bits.
+// SIM_INSIDE=<w>: the inputs inside a register are input w and those after it
+// (0: the first ones of the file). Without it, or with a negative w, a trial
+// chooses them where the run is long enough to pay for it (see inside_trial).
 //
 // sim --asm <out.s> <files> also writes the code as an assembly file: every
 // instruction with its bytes, with what it computes on the signals of the
@@ -1822,14 +1825,46 @@ struct Schedule
 	std::vector<std::string> notes;    // the schedule in words, when asked for
 };
 
+// The inputs that are the bits of the block number, bit 0 first, when those
+// of the mask `inside` are inside a register: bit 0 goes to the input that
+// reaches the fewest instructions, bit 1 to the one that reaches the fewest
+// more, and so on. sup[n + i] is the mask of the inputs that instruction i
+// depends on. With lev, each instruction's level too: the lowest bit it
+// depends on, or the number of bits where it depends on none.
+static std::vector<int> block_order(const std::vector<uint64_t> &sup, int n, int G, uint64_t inside, std::vector<int> *lev = nullptr)
+{
+	std::vector<int> at, more(n, 0);
+	std::vector<char> reached(G, 0);
+	const int no = n - __builtin_popcountll(inside);
+	if (lev) lev->assign(G, no);
+	for (int i = 0; i < G; ++i)
+		for (uint64_t x = sup[n + i]; x; x &= x - 1) ++more[__builtin_ctzll(x)];
+	uint64_t placed = inside;
+	for (int p = 0; p < no; ++p)
+	{
+		int best = -1;
+		for (int v = 0; v < n; ++v)
+			if (!(placed >> v & 1) && (best < 0 || more[v] < more[best])) best = v;
+		placed |= 1ull << best, at.push_back(best);
+		for (int i = 0; i < G; ++i)
+			if (!reached[i] && (sup[n + i] >> best & 1))
+			{
+				reached[i] = 1;
+				if (lev) (*lev)[i] = p;
+				for (uint64_t x = sup[n + i]; x; x &= x - 1) --more[__builtin_ctzll(x)];
+			}
+	}
+	return at;
+}
+
 // What is computed when. A block is one register of assignments: the inputs
 // in `inside` take every value inside it, the others are the bits of the
 // block's number, which counts up. A value changes only when an input it
 // depends on does, so:
-//  - The inputs inside a register are the first ones of the file. Which
-//    inputs share a register decides how much work the error takes (a
-//    register without an error is skipped), so the registers stay what they
-//    were and only their order changes.
+//  - The inputs inside a register are the first ones of mp, which main put
+//    there (see inside_trial). Which inputs share a register decides how much
+//    work the error takes (a register without an error is skipped), so here
+//    the registers stay what they are and only their order changes.
 //  - Bit 0 of the number, which changes every block, goes to the input that
 //    reaches the fewest instructions, bit 1 to the one that reaches the fewest
 //    more, and so on.
@@ -1858,25 +1893,10 @@ static Schedule schedule(const Mapped &mp, const Target &tg, Jit &jit, bool cach
 	for (int i = 0; i < G; ++i)
 		for (int j = 0; j < mp.ops[i].k; ++j) sup[n + i] |= sup[mp.ops[i].in[j]];
 	std::vector<int> bit(n, -1);
-	{
-		std::vector<char> reached(G, 0);
-		uint64_t placed = 0;
-		for (int p = 0; p < no; ++p)
-		{
-			std::vector<int> more(n, 0);
-			for (int i = 0; i < G; ++i)
-				if (!reached[i])
-					for (uint64_t x = sup[n + i] & ~placed; x; x &= x - 1) ++more[__builtin_ctzll(x)];
-			int best = -1;
-			for (int v = n - no; v < n; ++v)
-				if (!(placed >> v & 1) && (best < 0 || more[v] < more[best])) best = v;
-			bit[best] = p, placed |= 1ull << best, P.at.push_back(best);
-			for (int i = 0; i < G; ++i)
-				if (sup[n + i] >> best & 1) reached[i] = 1;
-		}
-		for (int v = 0; v < n; ++v)
-			if (bit[v] < 0) P.inside.push_back(v);
-	}
+	P.at = block_order(sup, n, G, (1ull << (n - no)) - 1);
+	for (int p = 0; p < no; ++p) bit[P.at[p]] = p;
+	for (int v = 0; v < n; ++v)
+		if (bit[v] < 0) P.inside.push_back(v);
 
 	// the bits of the block number each value depends on; for an
 	// instruction, those of the instructions that read it too
@@ -2130,6 +2150,103 @@ static Schedule schedule(const Mapped &mp, const Target &tg, Jit &jit, bool cach
 		for (size_t gi = 0; gi < P.groups.size(); ++gi)
 			if (P.groups[gi].level <= c) P.steps[c].push_back(gi);
 	return P;
+}
+
+// The inputs first .. first + count - 1 become inputs 0 .. count - 1; the
+// others keep their order after them.
+static void inputs_first(Mapped &mp, int first, int count)
+{
+	const int n = mp.n;
+	auto to = [&](int v) { return v < first ? v + count : v < first + count ? v - first : v; };
+	for (Op &o : mp.ops)
+		for (int j = 0; j < o.k; ++j)
+			if (o.in[j] < n) o.in[j] = to(o.in[j]);
+	for (Output &o : mp.outs)
+		if (o.val >= 0 && o.val < n) o.val = to(o.val);
+	std::vector<int> in(n);
+	for (int v = 0; v < n; ++v) in[to(v)] = mp.in[v];
+	mp.in.swap(in);
+	if (!mp.name.empty())
+	{
+		std::vector<std::string> name(n);
+		for (int v = 0; v < n; ++v) name[to(v)] = mp.name[v];
+		std::move(name.begin(), name.end(), mp.name.begin());
+	}
+}
+
+// Which inputs go inside a register. The counts are the same for any choice,
+// the time is not: a block where no assignment has an error is skipped, a
+// digit of |e| that is 0 on a whole block costs nothing, and the inputs
+// inside decide which assignments share a block. The choices tried are the
+// runs of consecutive inputs, as the bits of a bus are next to each other in a
+// file. Each is given the same SAMPLE blocks, the other inputs at random
+// values, run by code without the cache (there any inputs may be the ones
+// inside), and an estimate of what a block costs, in instructions:
+//  - for the gates, what the levels of the schedule run a block;
+//  - for the metrics, ERR for a block with an error and DIGIT for each digit
+//    of |e| that is not 0 on it. These weights are rough: they are the times
+//    of the 20-bit multiplier pair, in those of its instructions.
+// The first inputs of the file stay unless another run is cheaper by 3%.
+// Returns the first input of the run; cost: the estimate for the first
+// inputs of the file over the one for that run.
+enum : int { SAMPLE = 512 };
+static int inside_trial(const Mapped &mp, const Target &tg, int K, double &cost)
+{
+	const int n = mp.n, G = mp.ops.size(), W = tg.words, ni = 6 + __builtin_ctz(W), no = n - ni;
+	const double ERR = tg.cut > 2 ? 300 : 480, DIGIT = tg.cut > 2 ? 80 : 128;
+	FILE *listing = asm_out;
+	asm_out = nullptr;
+	Jit jit(tg);
+	const Schedule P = schedule(mp, tg, jit, false, 0, 0);
+	asm_out = listing;
+	uint64_t *V = (uint64_t *)std::aligned_alloc(64, (size_t)P.slots * 64);
+	std::memset(V, 0, (size_t)P.slots * 64);
+	std::vector<uint64_t> sup(n + G, 0);
+	for (int v = 0; v < n; ++v) sup[v] = 1ull << v;
+	for (int i = 0; i < G; ++i)
+		for (int j = 0; j < mp.ops[i].k; ++j) sup[n + i] |= sup[mp.ops[i].in[j]];
+	std::vector<const uint64_t *> E(K);
+	for (int k = 0; k < K; ++k) E[k] = V + (size_t)P.eslot[k] * W;
+	std::vector<uint64_t> digit(std::max(1, (K + 5) / 7));
+	std::vector<int> lev;
+	int best = 0;
+	double least = 0, first = 0;
+	for (int a = 0; a <= no; ++a)
+	{
+		block_order(sup, n, G, ((1ull << ni) - 1) << a, &lev);
+		double gates = 0;
+		for (int i = 0; i < G; ++i)
+			if (lev[i] < no) gates += std::ldexp(1.0, -lev[i]);
+		uint64_t errs = 0, digits = 0, seed = 0x243F6A8885A308D3ull;
+		for (int s = 0; s < SAMPLE; ++s)
+		{
+			// the other inputs: the bits of a number that is the same for every choice
+			uint64_t x = seed += 0x9E3779B97F4A7C15ull;
+			x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull, x = (x ^ (x >> 27)) * 0x94D049BB133111EBull, x ^= x >> 31;
+			for (int v = 0; v < n; ++v)
+				for (int w = 0; w < W; ++w)
+					V[v * W + w] = v < a || v >= a + ni ? (x >> v & 1 ? ~0ull : 0) : v - a < 6 ? X[v - a] : ((w >> (v - a - 6)) & 1 ? ~0ull : 0);
+			for (int gi : P.steps[no]) P.groups[gi].code(V);
+			// the digits of |e|, nearly: where a bit of e differs from the sign, and the lowest one where e < 0
+			uint64_t any = 0;
+			std::fill(digit.begin(), digit.end(), 0);
+			for (int w = 0; w < W; ++w)
+			{
+				const uint64_t sign = E[K - 1][w];
+				any |= sign, digit[0] |= sign;
+				for (int k = 0; k < K - 1; ++k) any |= E[k][w], digit[k / 7] |= E[k][w] ^ sign;
+			}
+			if (!any) continue;
+			++errs;
+			for (uint64_t d : digit) digits += d != 0;
+		}
+		const double c = gates + (ERR * errs + DIGIT * digits) / SAMPLE;
+		if (a == 0) first = least = c;
+		else if (c < least && c < 0.97 * first) least = c, best = a;
+	}
+	std::free(V);
+	cost = least > 0 ? first / least : 1;
+	return best;
 }
 
 // SIM_GPU=<gpus>: the gates and the metrics as one kernel of PTX, NVIDIA's
@@ -2673,7 +2790,7 @@ int main(int argc, char **argv)
 	const int gpus = gpu_env ? std::atoi(gpu_env) : 0;
 	if (gpus > 0 && asm_out) die("--asm writes the code of the CPU: not with SIM_GPU");
 	const Target tg = gpus > 0 ? Target{"GPU", 32, 8, 3, {TERN}} : target();
-	const Mapped mp = map(m, tg);
+	Mapped mp = map(m, tg);
 	if (asm_out)
 	{
 		const char *const c = remark;
@@ -2744,6 +2861,23 @@ int main(int argc, char **argv)
 		if (threads == 1) table_mb = std::atof(s);
 	const char *on = std::getenv("SIM_CACHE");
 	const bool cache = !on || std::atoi(on);
+	// the inputs inside a register: a trial where the run is long enough to pay for it, or SIM_INSIDE
+	if (n > lane_bits)
+	{
+		const int last = n - lane_bits; // a run may start at input 0 .. last
+		const char *given = std::getenv("SIM_INSIDE");
+		const int want = given ? std::atoi(given) : -1;
+		const bool trial = want < 0 && (given || (1ull << last) >= (uint64_t)threads * (last + 1) * SAMPLE * 256);
+		double cost = 1;
+		const int first = trial ? inside_trial(mp, tg, K, cost) : std::max(0, std::min(want, last));
+		if (first) inputs_first(mp, first, lane_bits);
+		if (!trial && given) printf("inside a register: inputs %d to %d (SIM_INSIDE)\n", mp.in[0], mp.in[lane_bits - 1]);
+		else if (trial && first)
+			printf("inside a register: inputs %d to %d, the cheapest of %d choices in a trial of %d blocks each (the first %d inputs: %.2f times the cost)\n",
+				   mp.in[0], mp.in[lane_bits - 1], last + 1, (int)SAMPLE, lane_bits, cost);
+		else if (trial)
+			printf("inside a register: the first %d inputs, which a trial of %d choices on %d blocks each leaves in place\n", lane_bits, last + 1, (int)SAMPLE);
+	}
 	Jit jit(tg);
 	const char *show = std::getenv("SIM_CACHE_SCHEDULE");
 	const Schedule P = schedule(mp, tg, jit, cache, table_mb * 1048576.0, show ? std::atoi(show) : 0);

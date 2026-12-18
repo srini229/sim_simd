@@ -744,6 +744,26 @@ of `sim`, and its sum for the mean error distance is `sum_abs`. With GCC 13
 or later, VACSEM compiles only with `CXXFLAGS="-include cstdint"` given to
 `cmake`.
 
+On the same Ryzen 9 7900X, one pair at a time on one thread and within
+limits of 300 s per count and 600 s per metric, VACSEM finishes the error
+rate on 264 of the 274 pairs and the mean error distance on 243. Its counts
+equal those of `sim` on every one of them. It finishes both metrics on 241
+pairs. The table gives its time for these and ours, which is the time to
+build the miter and to run `sim` with AVX-512 for all five metrics.
+
+| Benchmark | Pairs | VACSEM | Miter and `sim` | Ratio |
+|---|---:|---:|---:|---:|
+| `mult16-new` | 11 | 4699.8 s | 14.7 s | 320× |
+| `mult15` | 22 | 760.4 s | 12.7 s | 59.8× |
+| `buttfly` | 34 | 63.0 s | 29.7 s | 2.1× |
+| the other 13 | 174 | 144.5 s | 27.3 s | 5.3× |
+| All | 241 | 5667.6 s | 84.4 s | 67.1× |
+
+`sim` is faster on 213 of the 241 pairs. VACSEM is faster on 18 of the 34
+pairs of `buttfly`, and on ten others by at most 0.24 s. The 33 pairs on
+which it does not finish both metrics are the ten of `sin`, the ten of
+`log2` and 13 of `mult16-new`.
+
 ## 8. EvoApproxLib
 
 [EvoApproxLib](https://github.com/ehw-fit/evoapproxlib) is a library of

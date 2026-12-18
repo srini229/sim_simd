@@ -12,7 +12,7 @@ seven_inputs.cnf|variable 8 is not a gate of at most 6 inputs
 loose_clause.cnf|clauses that are not part of a gate
 no_error_bit.cnf|an error bit that no clause defines
 huge_bit.cnf|a number in huge_bit.cnf cannot be read
-inputs41.cnf|41 inputs to enumerate: at most 40
+inputs49.cnf|49 inputs to enumerate: at most 48
 absent.v good.genlib|cannot open absent.v
 good.v absent.genlib|cannot open absent.genlib
 good.v no_expression.genlib|gate and2 has no expression

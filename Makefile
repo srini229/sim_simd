@@ -6,6 +6,7 @@
 # make fuzz     random circuits against a reference (needs python3)
 # make big      runs the two miters of 2^32 assignments, with and without the cache
 # make long     runs the two long examples: log2 (about a minute) and mult20 (tens of minutes); SIM_THREADS=<t> shortens them
+# make test-gpu the unit tests on NVIDIA GPUs (SIM_GPU), then mult16 and mult20 on them (needs a GPU and its driver)
 # make jit      builds and runs examples/jit_min.c, a just-in-time compiler for three gates (x86-64 with AVX2 only)
 CXX ?= g++
 CXXFLAGS ?= -O3
@@ -35,6 +36,10 @@ big: sim
 log2 mult20 long: sim
 	$(MAKE) --no-print-directory -C examples $@
 
+test-gpu: sim
+	$(MAKE) --no-print-directory -C tests gpu
+	$(MAKE) --no-print-directory -C examples gpu
+
 jit:
 	$(MAKE) --no-print-directory -C examples jit
 
@@ -42,4 +47,4 @@ clean:
 	$(RM) sim examples/jit_min
 	$(RM) -r tests/build tests/failed
 
-.PHONY: check test test-all listing fuzz big log2 mult20 long jit clean
+.PHONY: check test test-all test-gpu listing fuzz big log2 mult20 long jit clean

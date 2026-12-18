@@ -37,6 +37,9 @@
 // there are none); SIM_CACHE_SCHEDULE=1 prints the schedule (2: every instruction too).
 // SIM_PAIRS=1 takes the sums of |e| and e^2 from the counts of pairs of error
 // bits also on a processor with GFNI, where they come from digits of seven bits.
+// SIM_INSIDE=<w>: the inputs inside a register are input w and those after it
+// (0: the first ones of the file). Without it, or with a negative w, a trial
+// chooses them where the run is long enough to pay for it (see inside_trial).
 //
 // sim --asm <out.s> <files> also writes the code as an assembly file: every
 // instruction with its bytes, with what it computes on the signals of the
@@ -67,7 +70,12 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <dlfcn.h>
 #include <sys/mman.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
@@ -1419,8 +1427,9 @@ struct DigitSums
 	uint64_t *mem;					 // registers: a[K], D[8 ND], s32[NP], d64[ND]
 	std::vector<uint64_t> sum, prod; // the totals of a digit and of a pair, after finish()
 	uint32_t pending = 0;			 // blocks in s32 since the last flush
+	std::vector<char> live;			 // the digits not 0 on every assignment of a block
 
-	explicit DigitSums(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0)
+	explicit DigitSums(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0), live(ND, 0)
 	{
 		const size_t bytes = (size_t)(K + 9 * ND + NP) * 32;
 		mem = (uint64_t *)std::aligned_alloc(32, bytes);
@@ -1479,11 +1488,19 @@ struct DigitSums
 			a[k] = _mm256_xor_si256(x, carry);
 			carry = _mm256_and_si256(carry, x);
 		}
+		// the digits that are not 0 on every assignment of the block: only they are transposed and summed
+		for (int d = 0; d < ND; ++d)
+		{
+			__m256i t = a[7 * d];
+			for (int k = 7 * d + 1; k < 7 * d + 7 && k < K; ++k) t = _mm256_or_si256(t, a[k]);
+			live[d] = !_mm256_testz_si256(t, t);
+		}
 		// the digits. The transpose puts the slice of byte j of a word at bit 7 - j, so byte 0 is the
 		// empty eighth slice and byte j is slice 7d + 7 - j. Byte p of the result is assignment p of the eight.
 		const __m256i ident = _mm256_set1_epi64x((long long)0x8040201008040201ull), one16 = _mm256_set1_epi16(1);
 		for (int d = 0; d < ND; ++d)
 		{
+			if (!live[d]) continue;
 			__m256i r[8], u[8], v[8];
 			r[0] = zero;
 			for (int j = 1; j < 8; ++j) r[j] = 7 * d + 7 - j < K ? a[7 * d + 7 - j] : zero;
@@ -1502,11 +1519,17 @@ struct DigitSums
 		int p = 0;
 		for (int d = 0; d < ND; ++d)
 		{
+			if (!live[d])
+			{
+				p += ND - d;
+				continue;
+			}
 			__m256i sd = d64[d];
 			for (int c = 0; c < 8; ++c) sd = _mm256_add_epi64(sd, _mm256_sad_epu8(D[d * 8 + c], zero));
 			d64[d] = sd;
 			for (int f = d; f < ND; ++f, ++p)
 			{
+				if (!live[f]) continue;
 				__m256i sp = s32[p];
 				for (int c = 0; c < 8; ++c) sp = _mm256_add_epi32(sp, _mm256_madd_epi16(_mm256_maddubs_epi16(D[d * 8 + c], D[f * 8 + c]), one16));
 				s32[p] = sp;
@@ -1561,8 +1584,9 @@ struct DigitSums8
 	uint64_t *mem;					 // registers: a[K], D[8 ND], s32[NP], d64[ND]
 	std::vector<uint64_t> sum, prod; // the totals of a digit and of a pair, after finish()
 	uint32_t pending = 0;			 // blocks in s32 since the last flush
+	std::vector<char> live;			 // the digits not 0 on every assignment of a block
 
-	explicit DigitSums8(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0)
+	explicit DigitSums8(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0), live(ND, 0)
 	{
 		const size_t bytes = (size_t)(K + 9 * ND + NP) * 64;
 		mem = (uint64_t *)std::aligned_alloc(64, bytes);
@@ -1618,10 +1642,18 @@ struct DigitSums8
 			a[k] = _mm512_xor_si512(x, carry);
 			carry = _mm512_and_si512(carry, x);
 		}
+		// the digits that are not 0 on every assignment of the block: only they are transposed and summed
+		for (int d = 0; d < ND; ++d)
+		{
+			__m512i t = a[7 * d];
+			for (int k = 7 * d + 1; k < 7 * d + 7 && k < K; ++k) t = _mm512_or_si512(t, a[k]);
+			live[d] = _mm512_test_epi64_mask(t, t) != 0;
+		}
 		// the digits: byte 0 of a word is the empty eighth slice and byte j is slice 7d + 7 - j, as on AVX2
 		const __m512i ident = _mm512_set1_epi64((long long)0x8040201008040201ull), one16 = _mm512_set1_epi16(1);
 		for (int d = 0; d < ND; ++d)
 		{
+			if (!live[d]) continue;
 			__m512i r[8], u[8], v[8];
 			r[0] = zero;
 			for (int j = 1; j < 8; ++j) r[j] = 7 * d + 7 - j < K ? a[7 * d + 7 - j] : zero;
@@ -1640,11 +1672,17 @@ struct DigitSums8
 		int p = 0;
 		for (int d = 0; d < ND; ++d)
 		{
+			if (!live[d])
+			{
+				p += ND - d;
+				continue;
+			}
 			__m512i sd = d64[d];
 			for (int c = 0; c < 8; ++c) sd = _mm512_add_epi64(sd, _mm512_sad_epu8(D[d * 8 + c], zero));
 			d64[d] = sd;
 			for (int f = d; f < ND; ++f, ++p)
 			{
+				if (!live[f]) continue;
 				__m512i sp = s32[p];
 				for (int c = 0; c < 8; ++c) sp = _mm512_add_epi32(sp, _mm512_madd_epi16(_mm512_maddubs_epi16(D[d * 8 + c], D[f * 8 + c]), one16));
 				s32[p] = sp;
@@ -1697,6 +1735,12 @@ struct Big
 			w[i] = (uint64_t)c;
 			c >>= 64;
 		}
+	}
+	Big plus(const Big &b) const
+	{
+		Big r = *this;
+		for (size_t i = 0; i < b.w.size(); ++i) r.add(b.w[i], 64 * i);
+		return r;
 	}
 	Big shl(int s) const
 	{
@@ -1781,14 +1825,46 @@ struct Schedule
 	std::vector<std::string> notes;    // the schedule in words, when asked for
 };
 
+// The inputs that are the bits of the block number, bit 0 first, when those
+// of the mask `inside` are inside a register: bit 0 goes to the input that
+// reaches the fewest instructions, bit 1 to the one that reaches the fewest
+// more, and so on. sup[n + i] is the mask of the inputs that instruction i
+// depends on. With lev, each instruction's level too: the lowest bit it
+// depends on, or the number of bits where it depends on none.
+static std::vector<int> block_order(const std::vector<uint64_t> &sup, int n, int G, uint64_t inside, std::vector<int> *lev = nullptr)
+{
+	std::vector<int> at, more(n, 0);
+	std::vector<char> reached(G, 0);
+	const int no = n - __builtin_popcountll(inside);
+	if (lev) lev->assign(G, no);
+	for (int i = 0; i < G; ++i)
+		for (uint64_t x = sup[n + i]; x; x &= x - 1) ++more[__builtin_ctzll(x)];
+	uint64_t placed = inside;
+	for (int p = 0; p < no; ++p)
+	{
+		int best = -1;
+		for (int v = 0; v < n; ++v)
+			if (!(placed >> v & 1) && (best < 0 || more[v] < more[best])) best = v;
+		placed |= 1ull << best, at.push_back(best);
+		for (int i = 0; i < G; ++i)
+			if (!reached[i] && (sup[n + i] >> best & 1))
+			{
+				reached[i] = 1;
+				if (lev) (*lev)[i] = p;
+				for (uint64_t x = sup[n + i]; x; x &= x - 1) --more[__builtin_ctzll(x)];
+			}
+	}
+	return at;
+}
+
 // What is computed when. A block is one register of assignments: the inputs
 // in `inside` take every value inside it, the others are the bits of the
 // block's number, which counts up. A value changes only when an input it
 // depends on does, so:
-//  - The inputs inside a register are the first ones of the file. Which
-//    inputs share a register decides how much work the error takes (a
-//    register without an error is skipped), so the registers stay what they
-//    were and only their order changes.
+//  - The inputs inside a register are the first ones of mp, which main put
+//    there (see inside_trial). Which inputs share a register decides how much
+//    work the error takes (a register without an error is skipped), so here
+//    the registers stay what they are and only their order changes.
 //  - Bit 0 of the number, which changes every block, goes to the input that
 //    reaches the fewest instructions, bit 1 to the one that reaches the fewest
 //    more, and so on.
@@ -1817,25 +1893,10 @@ static Schedule schedule(const Mapped &mp, const Target &tg, Jit &jit, bool cach
 	for (int i = 0; i < G; ++i)
 		for (int j = 0; j < mp.ops[i].k; ++j) sup[n + i] |= sup[mp.ops[i].in[j]];
 	std::vector<int> bit(n, -1);
-	{
-		std::vector<char> reached(G, 0);
-		uint64_t placed = 0;
-		for (int p = 0; p < no; ++p)
-		{
-			std::vector<int> more(n, 0);
-			for (int i = 0; i < G; ++i)
-				if (!reached[i])
-					for (uint64_t x = sup[n + i] & ~placed; x; x &= x - 1) ++more[__builtin_ctzll(x)];
-			int best = -1;
-			for (int v = n - no; v < n; ++v)
-				if (!(placed >> v & 1) && (best < 0 || more[v] < more[best])) best = v;
-			bit[best] = p, placed |= 1ull << best, P.at.push_back(best);
-			for (int i = 0; i < G; ++i)
-				if (sup[n + i] >> best & 1) reached[i] = 1;
-		}
-		for (int v = 0; v < n; ++v)
-			if (bit[v] < 0) P.inside.push_back(v);
-	}
+	P.at = block_order(sup, n, G, (1ull << (n - no)) - 1);
+	for (int p = 0; p < no; ++p) bit[P.at[p]] = p;
+	for (int v = 0; v < n; ++v)
+		if (bit[v] < 0) P.inside.push_back(v);
 
 	// the bits of the block number each value depends on; for an
 	// instruction, those of the instructions that read it too
@@ -2091,6 +2152,622 @@ static Schedule schedule(const Mapped &mp, const Target &tg, Jit &jit, bool cach
 	return P;
 }
 
+// The inputs first .. first + count - 1 become inputs 0 .. count - 1; the
+// others keep their order after them.
+static void inputs_first(Mapped &mp, int first, int count)
+{
+	const int n = mp.n;
+	auto to = [&](int v) { return v < first ? v + count : v < first + count ? v - first : v; };
+	for (Op &o : mp.ops)
+		for (int j = 0; j < o.k; ++j)
+			if (o.in[j] < n) o.in[j] = to(o.in[j]);
+	for (Output &o : mp.outs)
+		if (o.val >= 0 && o.val < n) o.val = to(o.val);
+	std::vector<int> in(n);
+	for (int v = 0; v < n; ++v) in[to(v)] = mp.in[v];
+	mp.in.swap(in);
+	if (!mp.name.empty())
+	{
+		std::vector<std::string> name(n);
+		for (int v = 0; v < n; ++v) name[to(v)] = mp.name[v];
+		std::move(name.begin(), name.end(), mp.name.begin());
+	}
+}
+
+// Which inputs go inside a register. The counts are the same for any choice,
+// the time is not: a block where no assignment has an error is skipped, a
+// digit of |e| that is 0 on a whole block costs nothing, and the inputs
+// inside decide which assignments share a block. The choices tried are the
+// runs of consecutive inputs, as the bits of a bus are next to each other in a
+// file. Each is given the same SAMPLE blocks, the other inputs at random
+// values, run by code without the cache (there any inputs may be the ones
+// inside), and an estimate of what a block costs, in instructions:
+//  - for the gates, what the levels of the schedule run a block;
+//  - for the metrics, ERR for a block with an error and DIGIT for each digit
+//    of |e| that is not 0 on it. These weights are rough: they are the times
+//    of the 20-bit multiplier pair, in those of its instructions.
+// The first inputs of the file stay unless another run is cheaper by 3%.
+// Returns the first input of the run; cost: the estimate for the first
+// inputs of the file over the one for that run.
+enum : int { SAMPLE = 512 };
+static int inside_trial(const Mapped &mp, const Target &tg, int K, double &cost)
+{
+	const int n = mp.n, G = mp.ops.size(), W = tg.words, ni = 6 + __builtin_ctz(W), no = n - ni;
+	const double ERR = tg.cut > 2 ? 300 : 480, DIGIT = tg.cut > 2 ? 80 : 128;
+	FILE *listing = asm_out;
+	asm_out = nullptr;
+	Jit jit(tg);
+	const Schedule P = schedule(mp, tg, jit, false, 0, 0);
+	asm_out = listing;
+	uint64_t *V = (uint64_t *)std::aligned_alloc(64, (size_t)P.slots * 64);
+	std::memset(V, 0, (size_t)P.slots * 64);
+	std::vector<uint64_t> sup(n + G, 0);
+	for (int v = 0; v < n; ++v) sup[v] = 1ull << v;
+	for (int i = 0; i < G; ++i)
+		for (int j = 0; j < mp.ops[i].k; ++j) sup[n + i] |= sup[mp.ops[i].in[j]];
+	std::vector<const uint64_t *> E(K);
+	for (int k = 0; k < K; ++k) E[k] = V + (size_t)P.eslot[k] * W;
+	std::vector<uint64_t> digit(std::max(1, (K + 5) / 7));
+	std::vector<int> lev;
+	int best = 0;
+	double least = 0, first = 0;
+	for (int a = 0; a <= no; ++a)
+	{
+		block_order(sup, n, G, ((1ull << ni) - 1) << a, &lev);
+		double gates = 0;
+		for (int i = 0; i < G; ++i)
+			if (lev[i] < no) gates += std::ldexp(1.0, -lev[i]);
+		uint64_t errs = 0, digits = 0, seed = 0x243F6A8885A308D3ull;
+		for (int s = 0; s < SAMPLE; ++s)
+		{
+			// the other inputs: the bits of a number that is the same for every choice
+			uint64_t x = seed += 0x9E3779B97F4A7C15ull;
+			x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull, x = (x ^ (x >> 27)) * 0x94D049BB133111EBull, x ^= x >> 31;
+			for (int v = 0; v < n; ++v)
+				for (int w = 0; w < W; ++w)
+					V[v * W + w] = v < a || v >= a + ni ? (x >> v & 1 ? ~0ull : 0) : v - a < 6 ? X[v - a] : ((w >> (v - a - 6)) & 1 ? ~0ull : 0);
+			for (int gi : P.steps[no]) P.groups[gi].code(V);
+			// the digits of |e|, nearly: where a bit of e differs from the sign, and the lowest one where e < 0
+			uint64_t any = 0;
+			std::fill(digit.begin(), digit.end(), 0);
+			for (int w = 0; w < W; ++w)
+			{
+				const uint64_t sign = E[K - 1][w];
+				any |= sign, digit[0] |= sign;
+				for (int k = 0; k < K - 1; ++k) any |= E[k][w], digit[k / 7] |= E[k][w] ^ sign;
+			}
+			if (!any) continue;
+			++errs;
+			for (uint64_t d : digit) digits += d != 0;
+		}
+		const double c = gates + (ERR * errs + DIGIT * digits) / SAMPLE;
+		if (a == 0) first = least = c;
+		else if (c < least && c < 0.97 * first) least = c, best = a;
+	}
+	std::free(V);
+	cost = least > 0 ? first / least : 1;
+	return best;
+}
+
+// SIM_GPU=<gpus>: the gates and the metrics as one kernel of PTX, NVIDIA's
+// virtual instruction set, compiled and run through the CUDA driver (libcuda,
+// opened at run time: sim needs no CUDA toolkit to build or to run). The
+// gates are covered as for AVX-512, a cut of three leaves for each lop3, the
+// GPU's instruction for any function of three 32-bit words. A word holds 32
+// assignments: the first five inputs are its lanes, the others are the bits of
+// the word's number. The low `loop` bits of that number are counted by a loop
+// in each thread and the high ones are the thread's chunk, so the schedule of
+// the CPU applies inside a thread: an instruction of level q runs in the words
+// whose number in the chunk is a multiple of 2^q, and one that depends on no
+// loop bit once a chunk. The values stay in registers from word to word.
+// The metrics: |e| bit-sliced as on the CPU, then made into digits of eight
+// bits, one byte for each lane (an 8 x 8 transpose of bits in three rounds),
+// so that dp4a forms the sums of the digits and of the products of two
+// digits, four lanes an instruction. The largest |e| is held bit-sliced in
+// registers, one for each bit of |e|, all ones or all zeros.
+// Each warp writes one record: nonzero, the largest |e|, its count, the sums of
+// the digits and those of the products of two digits.
+struct GpuCode
+{
+	std::string ptx;
+	int loop = 0, digits = 0; // the loop bits; digits of |e|
+	double share = 1;         // instructions run a word, of all of them
+	size_t record = 0;        // 64-bit words of a record
+};
+
+static GpuCode gpu_code(const Mapped &mp, int loop_wanted)
+{
+	GpuCode C;
+	const int n = mp.n, G = mp.ops.size(), K = mp.outs.size();
+	const int lanes = std::min(n, 5), no = n - lanes;
+	const int D = C.digits = (K + 7) / 8, P = D * (D + 1) / 2;
+	C.record = 3 + D + P;
+	// A few words a thread: the values of the instructions that run less often than every word stay in
+	// registers across the loop, and longer loops spill them (2^4 is fastest on mult16, mult20 and log2)
+	const int L = C.loop = std::min(no, loop_wanted >= 0 ? loop_wanted : 4);
+
+	// the order of the outer inputs, as on the CPU: bit 0 to the input that reaches the fewest instructions
+	std::vector<uint64_t> sup(n + G, 0), pm(n + G, 0);
+	for (int x = 0; x < n; ++x) sup[x] = 1ull << x;
+	for (int i = 0; i < G; ++i)
+		for (int j = 0; j < mp.ops[i].k; ++j) sup[n + i] |= sup[mp.ops[i].in[j]];
+	std::vector<int> pos(n, -1), at;
+	{
+		std::vector<char> reached(G, 0);
+		uint64_t placed = 0;
+		for (int p = 0; p < no; ++p)
+		{
+			std::vector<int> more(n, 0);
+			for (int i = 0; i < G; ++i)
+				if (!reached[i])
+					for (uint64_t x = sup[n + i] & ~placed; x; x &= x - 1) ++more[__builtin_ctzll(x)];
+			int best = -1;
+			for (int x = lanes; x < n; ++x)
+				if (!(placed >> x & 1) && (best < 0 || more[x] < more[best])) best = x;
+			pos[best] = p, placed |= 1ull << best, at.push_back(best);
+			for (int i = 0; i < G; ++i)
+				if (sup[n + i] >> best & 1) reached[i] = 1;
+		}
+	}
+	for (int x = lanes; x < n; ++x) pm[x] = 1ull << pos[x];
+	for (int i = 0; i < G; ++i)
+		for (int j = 0; j < mp.ops[i].k; ++j) pm[n + i] |= pm[mp.ops[i].in[j]];
+	// the level of an instruction: the lowest bit it depends on; L and above run once a chunk
+	std::vector<std::vector<int>> by_level(L + 1);
+	C.share = 0;
+	for (int i = 0; i < G; ++i)
+	{
+		const int q = std::min(L, pm[n + i] ? __builtin_ctzll(pm[n + i]) : L);
+		by_level[q].push_back(i);
+		C.share += std::ldexp(1.0, -q);
+	}
+	C.share /= std::max(1, G);
+
+	std::ostringstream o;
+	auto v = [](int x) { return "%v" + std::to_string(x); };
+	auto r = [](const char *s, int x) { return std::string(s) + std::to_string(x); };
+	const int A = 0xF0, B = 0xCC, Cc = 0xAA; // lop3's table is f(a, b, c) on these patterns
+	auto lop = [&](const std::string &d, const std::string &a, const std::string &b, const std::string &c, int f) {
+		o << "\tlop3.b32 " << d << ", " << a << ", " << b << ", " << c << ", " << (f & 255) << ";\n";
+	};
+	auto gates = [&](const std::vector<int> &ops) {
+		for (int i : ops)
+		{
+			const Op &op = mp.ops[i];
+			if (op.k == 0)
+			{
+				o << "\tmov.b32 " << v(n + i) << ", " << (op.tt & 1 ? -1 : 0) << ";\n";
+				continue;
+			}
+			// in[j] is bit j of the row of tt, and lop3 reads its first operand as bit 2. A missing
+			// operand repeats in[0], and the table reads only the bits of the operands there are
+			int f = 0;
+			for (int row = 0; row < 8; ++row) f |= ((op.tt >> (row & ((1 << op.k) - 1))) & 1) << row;
+			lop(v(n + i), v(op.in[op.k > 2 ? 2 : 0]), v(op.in[op.k > 1 ? 1 : 0]), v(op.in[0]), f);
+		}
+	};
+	// The sums are added up in 32 bits, which hold 1024 words (one grows by at most 8 * 4 * 255^2
+	// a word), and then into 64-bit totals in local memory: the registers are for the gates.
+	std::vector<std::string> acc;
+	for (int d = 0; d < D; ++d) acc.push_back(r("%s", d));
+	for (int p = 0; p < P; ++p) acc.push_back(r("%q", p));
+	auto flush = [&]() {
+		for (size_t i = 0; i < acc.size(); ++i)
+			o << "\tld.local.u64 %x, [tot+" << 8 * i << "];\n\tcvt.u64.u32 %z, " << acc[i] << ";\n\tadd.u64 %x, %x, %z;\n\tst.local.u64 [tot+" << 8 * i
+			  << "], %x;\n\tmov.u32 " << acc[i] << ", 0;\n";
+	};
+
+	// sm_61 for dp4a; the driver compiles it for the GPU it runs on
+	o << ".version 7.8\n.target sm_61\n.address_size 64\n"
+	  << ".visible .entry sim(.param .u64 cbegin, .param .u64 cend, .param .u64 recs, .param .u64 best)\n.maxntid 256, 1, 1\n{\n"
+	  << "\t.reg .b32 %v<" << n + G << ">, %e<" << K << ">, %a<" << 8 * D << ">, %s<" << D << ">, %q<" << P << ">;\n"
+	  << "\t.reg .b32 %t, %y, %valid, %any, %eq, %above, %most, %carry, %j, %cnt, %lo, %hi, %wlo, %whi, %ones, %live, %lim;\n"
+	  << "\t.reg .u32 %th, %blk, %nblk;\n";
+	o << "\t.local .align 8 .b8 tot[" << 8 * acc.size() << "];\n"
+	  << "\t.reg .u64 %c, %cend, %stride, %recs, %x, %z, %sum, %nz, %wce, %wcc, %best;\n\t.reg .pred %p, %lane0, %l<" << D << ">;\n"
+	  << "\tld.param.u64 %c, [cbegin];\n\tld.param.u64 %cend, [cend];\n\tld.param.u64 %recs, [recs];\n\tld.param.u64 %best, [best];\n"
+	  << "\tcvta.to.global.u64 %recs, %recs;\n\tcvta.to.global.u64 %best, %best;\n"
+	  << "\tmov.u32 %blk, %ctaid.x;\n\tmov.u32 %th, %tid.x;\n\tmov.u32 %nblk, %nctaid.x;\n"
+	  << "\tmul.wide.u32 %x, %blk, 256;\n\tcvt.u64.u32 %z, %th;\n\tadd.u64 %x, %x, %z;\n\tadd.u64 %c, %c, %x;\n"
+	  << "\tmul.wide.u32 %stride, %nblk, 256;\n\tmov.u64 %nz, 0;\n\tmov.u64 %wcc, 0;\n";
+	for (size_t i = 0; i < acc.size(); ++i) o << "\tmov.u32 " << acc[i] << ", 0;\n\tst.local.u64 [tot+" << 8 * i << "], 0;\n";
+	o << "\tmov.b32 %wlo, 0;\n\tmov.b32 %whi, 0;\n\tmov.u32 %cnt, 0;\n\tmov.b32 %lim, 0;\n";
+	o << "\tmov.b32 %ones, 0x01010101;\n";
+	const char *pattern[5] = {"0xAAAAAAAA", "0xCCCCCCCC", "0xF0F0F0F0", "0xFF00FF00", "0xFFFF0000"};
+	for (int i = 0; i < lanes; ++i) o << "\tmov.b32 " << v(i) << ", " << pattern[i] << ";\n";
+	o << "\tmov.b32 %valid, " << (n >= 5 ? -1 : (int)((1ull << (1 << n)) - 1)) << ";\n";
+
+	// lim: 2^ the digit of the top bit of the largest |e| (wlo, whi), held in x
+	auto limit = [&]() {
+		o << "\tclz.b64 %t, %x;\n\tsub.u32 %t, 63, %t;\n\tshr.u32 %t, %t, 3;\n\tmov.b32 %lim, 1;\n\tshl.b32 %lim, %lim, %t;\n";
+	};
+	// a chunk: its inputs and what depends on no other. And the largest |e| that a thread of the GPU
+	// has met (best), if larger than this thread's, becomes its own, of no lanes yet: its lanes and
+	// those above it are then counted here, and the others skip the comparison (below)
+	o << "CHUNK:\n\tsetp.ge.u64 %p, %c, %cend;\n\t@%p bra FIN;\n"
+	  << "\tld.volatile.global.u64 %x, [%best];\n\tmov.b64 %z, {%wlo, %whi};\n\tsetp.le.u64 %p, %x, %z;\n\t@%p bra OWN;\n"
+	  << "\tmov.b64 {%wlo, %whi}, %x;\n\tmov.u64 %wcc, 0;\n";
+	limit();
+	o << "OWN:\n";
+	for (int q = L; q < no; ++q)
+		o << "\tshr.u64 %x, %c, " << q - L << ";\n\tcvt.u32.u64 %t, %x;\n\tand.b32 %t, %t, 1;\n\tneg.s32 " << v(at[q]) << ", %t;\n";
+	gates(by_level[L]);
+	o << "\tmov.u32 %j, 0;\nWORD:\n";
+	// level q, and its input, where the low q bits of j are 0; the levels from the highest
+	for (int q = L - 1; q >= 0; --q)
+	{
+		o << "\tand.b32 %t, %j, " << ((1u << q) - 1) << ";\n\tsetp.ne.u32 %p, %t, 0;\n\t@%p bra SKIP" << q << ";\n";
+		o << "\tshr.u32 %t, %j, " << q << ";\n\tand.b32 %t, %t, 1;\n\tneg.s32 " << v(at[q]) << ", %t;\n";
+		gates(by_level[q]);
+		o << "SKIP" << q << ":\n";
+	}
+
+	// the error bits, and the lanes where e is not 0
+	for (int k = 0; k < K; ++k)
+	{
+		const Output &out = mp.outs[k];
+		if (out.val < 0) o << "\tmov.b32 %e" << k << ", " << (out.inv ? -1 : 0) << ";\n";
+		else o << (out.inv ? "\tnot.b32 %e" : "\tmov.b32 %e") << k << ", " << v(out.val) << ";\n";
+	}
+	// (from the first error bit and not from 0: ptxas at level 1 and above crashes on a lop3 of a constant that decides a branch)
+	o << "\tmov.b32 %any, %e0;\n";
+	for (int k = 1; k < K; k += 2) lop("%any", "%any", r("%e", k), r("%e", k + 1 < K ? k + 1 : k), A | B | Cc);
+	o << "\tand.b32 %any, %any, %valid;\n\tsetp.eq.b32 %p, %any, 0;\n\t@%p bra NEXT;\n";
+	o << "\tpopc.b32 %t, %any;\n\tcvt.u64.u32 %x, %t;\n\tadd.u64 %nz, %nz, %x;\n";
+	// |e| = (e ^ s) + s: x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
+	o << "\tand.b32 %carry, %e" << K - 1 << ", %valid;\n";
+	for (int k = 0; k < K; ++k)
+	{
+		lop("%t", r("%e", k), r("%e", K - 1), "%valid", (A ^ B) & Cc);
+		o << "\txor.b32 %a" << k << ", %t, %carry;\n\tand.b32 %carry, %carry, %t;\n";
+	}
+	for (int k = K; k < 8 * D; ++k) o << "\tmov.b32 %a" << k << ", 0;\n"; // the transposes below leave them changed
+	// The digits of eight bits of |e| that are not 0 in all the lanes of the word: l<d>, and bit d of live
+	// (only the bits of |e|, not the zeros above them; and with or, as ptxas 13.3 at level 4 crashes on these
+	// ors written as lop3, which it makes of them anyway)
+	o << "\tmov.b32 %live, 0;\n";
+	for (int d = 0; d < D; ++d)
+	{
+		o << "\tmov.b32 %t, %a" << 8 * d << ";\n";
+		for (int k = 8 * d + 1; k < std::min(8 * d + 8, K); ++k) o << "\tor.b32 %t, %t, %a" << k << ";\n";
+		o << "\tsetp.ne.b32 %l" << d << ", %t, 0;\n\tselp.b32 %t, " << (1 << d) << ", 0, %l" << d << ";\n\tor.b32 %live, %live, %t;\n";
+	}
+	// The largest |e|, against the largest so far (wlo, whi), from the top bit down: eq
+	// are the lanes equal to it so far, above those with a 1 where it has a 0. Few
+	// words have a lane above it, and those find the new largest and its lanes.
+	// Most words have no lane with a digit as high as the top one of the largest, below which
+	// all their lanes are, and skip it: lim is 2^ that digit, so then live < lim (lim is 0 at the start)
+	auto whalf = [](int k) { return k < 32 ? "%wlo" : "%whi"; };
+	o << "\tsetp.lt.u32 %p, %live, %lim;\n\t@%p bra DIGITS;\n";
+	o << "\tmov.b32 %eq, %any;\n\tmov.b32 %above, 0;\n";
+	for (int k = K - 1; k >= 0; --k)
+	{
+		o << "\tbfe.s32 %y, " << whalf(k) << ", " << k % 32 << ", 1;\n"; // its bit k, as all ones or all zeros
+		lop("%t", "%eq", r("%a", k), "%y", A & B & ~Cc);
+		o << "\tor.b32 %above, %above, %t;\n";
+		lop("%eq", "%eq", r("%a", k), "%y", A & ~(B ^ Cc));
+	}
+	o << "\tsetp.ne.b32 %p, %above, 0;\n\t@%p bra ABOVE;\n\tpopc.b32 %t, %eq;\n\tcvt.u64.u32 %x, %t;\n\tadd.u64 %wcc, %wcc, %x;\n"
+	  << "\tbra DIGITS;\nABOVE:\n\tmov.b32 %most, %any;\n\tmov.b32 %wlo, 0;\n\tmov.b32 %whi, 0;\n";
+	for (int k = K - 1; k >= 0; --k)
+		o << "\tand.b32 %t, %most, %a" << k << ";\n\tsetp.ne.b32 %p, %t, 0;\n\t@%p or.b32 " << whalf(k) << ", " << whalf(k) << ", " << (1u << (k % 32))
+		  << ";\n\t@%p mov.b32 %most, %t;\n";
+	o << "\tpopc.b32 %t, %most;\n\tcvt.u64.u32 %wcc, %t;\n\tmov.b64 %x, {%wlo, %whi};\n\tatom.global.max.u64 %z, [%best], %x;\n";
+	limit();
+	o << "DIGITS:\n";
+	// the digits: a[8d + i] is bit 8d + i of |e|, and after the transpose byte c of it is digit d of lane 8c + i
+	// A digit that is 0 in all the lanes of the word (the high digits, on most words of a multiplier)
+	// is not transposed and adds nothing. Digit d is transposed, and then its sum and its products
+	// with the digits f <= d that are not 0 are added
+	const unsigned mask[3] = {0x0F0F0F0F, 0x33333333, 0x55555555};
+	std::vector<std::vector<int>> pair(D, std::vector<int>(D));
+	for (int d = 0, p = 0; d < D; ++d)
+		for (int f = d; f < D; ++f, ++p) pair[d][f] = p;
+	for (int d = 0; d < D; ++d)
+	{
+		o << "\t@!%l" << d << " bra DEAD" << d << ";\n";
+		for (int s = 0, j = 4; j; j >>= 1, ++s)
+			for (int k = 0; k < 8; ++k)
+				if (!(k & j))
+				{
+					const std::string rk = r("%a", 8 * d + k), rj = r("%a", 8 * d + k + j);
+					o << "\tshr.b32 %t, " << rk << ", " << j << ";\n\tmov.b32 %y, " << mask[s] << ";\n";
+					lop("%t", "%t", rj, "%y", (A ^ B) & Cc);
+					o << "\txor.b32 " << rj << ", " << rj << ", %t;\n\tshl.b32 %t, %t, " << j << ";\n\txor.b32 " << rk << ", " << rk << ", %t;\n";
+				}
+		for (int i = 0; i < 8; ++i) o << "\tdp4a.u32.u32 %s" << d << ", %a" << 8 * d + i << ", %ones, %s" << d << ";\n";
+		for (int f = 0; f <= d; ++f)
+		{
+			const int p = pair[f][d];
+			if (f < d) o << "\t@!%l" << f << " bra PAIR" << p << ";\n";
+			for (int i = 0; i < 8; ++i) o << "\tdp4a.u32.u32 %q" << p << ", %a" << 8 * f + i << ", %a" << 8 * d + i << ", %q" << p << ";\n";
+			if (f < d) o << "PAIR" << p << ":\n";
+		}
+		o << "DEAD" << d << ":\n";
+	}
+	// cnt counts the words across the chunks, for the flushes
+	o << "NEXT:\n\tadd.u32 %j, %j, 1;\n\tadd.u32 %cnt, %cnt, 1;\n\tand.b32 %t, %cnt, 1023;\n\tsetp.ne.u32 %p, %t, 0;\n\t@%p bra NOFLUSH;\n";
+	flush();
+	o << "NOFLUSH:\n\tsetp.lt.u32 %p, %j, " << (1u << L) << ";\n\t@%p bra WORD;\n"
+	  << "\tadd.u64 %c, %c, %stride;\n\tbra CHUNK;\nFIN:\n";
+	flush();
+
+	// each warp's sums by shuffles, one at a time, and lane 0 writes them
+	o << "\tmov.b64 %wce, {%wlo, %whi};\n\tand.b32 %t, %th, 31;\n\tsetp.eq.u32 %lane0, %t, 0;\n"
+	  << "\tmul.wide.u32 %x, %blk, 256;\n\tcvt.u64.u32 %z, %th;\n\tadd.u64 %x, %x, %z;\n\tshr.u64 %x, %x, 5;\n"
+	  << "\tmul.lo.u64 %x, %x, " << 8 * C.record << ";\n\tadd.u64 %recs, %x, %recs;\n";
+	auto shfl = [&](const std::string &x, int off) {
+		o << "\tmov.b64 {%lo, %hi}, " << x << ";\n\tshfl.sync.down.b32 %lo, %lo, " << off << ", 31, -1;\n\tshfl.sync.down.b32 %hi, %hi, " << off
+		  << ", 31, -1;\n\tmov.b64 %z, {%lo, %hi};\n";
+	};
+	for (size_t i = 0; i <= acc.size(); ++i)
+	{
+		if (i) o << "\tld.local.u64 %sum, [tot+" << 8 * (i - 1) << "];\n";
+		else o << "\tmov.u64 %sum, %nz;\n";
+		for (int off = 16; off; off >>= 1) shfl("%sum", off), o << "\tadd.u64 %sum, %sum, %z;\n";
+		o << "\t@%lane0 st.global.u64 [%recs+" << 8 * (i ? i + 2 : 0) << "], %sum;\n";
+	}
+	for (int off = 16; off; off >>= 1)
+	{
+		// the other's largest |e| and its count: an equal one adds, a larger one replaces
+		shfl("%wce", off);
+		o << "\tmov.u64 %x, %z;\n";
+		shfl("%wcc", off);
+		o << "\tsetp.eq.u64 %p, %x, %wce;\n\t@%p add.u64 %wcc, %wcc, %z;\n\tsetp.gt.u64 %p, %x, %wce;\n\t@%p mov.u64 %wce, %x;\n\t@%p mov.u64 %wcc, %z;\n";
+	}
+	o << "\t@%lane0 st.global.u64 [%recs+8], %wce;\n\t@%lane0 st.global.u64 [%recs+16], %wcc;\n\tret;\n}\n";
+	C.ptx = o.str();
+	return C;
+}
+
+// The calls of the CUDA driver that sim makes, from libcuda at run time
+struct Cuda
+{
+	typedef int R;
+	typedef unsigned long long Ptr;
+	void *lib = nullptr;
+	R (*cuInit)(unsigned);
+	R (*cuDeviceGetCount)(int *);
+	R (*cuDeviceGet)(int *, int);
+	R (*cuDeviceGetAttribute)(int *, int, int);
+	R (*cuDeviceGetName)(char *, int, int);
+	R (*cuDevicePrimaryCtxRetain)(void **, int);
+	R (*cuCtxSetCurrent)(void *);
+	R (*cuCtxSynchronize)();
+	R (*cuLinkCreate)(unsigned, int *, void **, void **);
+	R (*cuLinkAddData)(void *, int, void *, size_t, const char *, unsigned, int *, void **);
+	R (*cuLinkComplete)(void *, void **, size_t *);
+	R (*cuLinkDestroy)(void *);
+	R (*cuModuleLoadData)(void **, const void *);
+	R (*cuModuleGetFunction)(void **, void *, const char *);
+	R (*cuMemAlloc)(Ptr *, size_t);
+	R (*cuMemFree)(Ptr);
+	R (*cuMemcpyDtoH)(void *, Ptr, size_t);
+	R (*cuMemcpyHtoD)(Ptr, const void *, size_t);
+	R (*cuLaunchKernel)(void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **);
+	template <class F> bool get(F &f, const char *name) { return (f = (F)dlsym(lib, name)) != nullptr; }
+	bool open()
+	{
+		if (!(lib = dlopen("libcuda.so.1", RTLD_NOW))) return false;
+		return get(cuInit, "cuInit") && get(cuDeviceGetCount, "cuDeviceGetCount") && get(cuDeviceGet, "cuDeviceGet") &&
+			   get(cuDeviceGetAttribute, "cuDeviceGetAttribute") && get(cuDeviceGetName, "cuDeviceGetName") &&
+			   get(cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain") && get(cuCtxSetCurrent, "cuCtxSetCurrent") &&
+			   get(cuCtxSynchronize, "cuCtxSynchronize") && get(cuLinkCreate, "cuLinkCreate_v2") && get(cuLinkAddData, "cuLinkAddData_v2") &&
+			   get(cuLinkComplete, "cuLinkComplete") && get(cuLinkDestroy, "cuLinkDestroy") && get(cuModuleLoadData, "cuModuleLoadData") &&
+			   get(cuModuleGetFunction, "cuModuleGetFunction") && get(cuMemAlloc, "cuMemAlloc_v2") && get(cuMemFree, "cuMemFree_v2") &&
+			   get(cuMemcpyDtoH, "cuMemcpyDtoH_v2") && get(cuMemcpyHtoD, "cuMemcpyHtoD_v2") && get(cuLaunchKernel, "cuLaunchKernel") && !cuInit(0);
+	}
+};
+
+// What the GPUs count, as the CPU's threads do
+struct GpuTotals
+{
+	uint64_t nonzero = 0, wce = 0, wce_count = 0;
+	std::vector<Big> dsum, dprod;
+	bool operator==(const GpuTotals &t) const
+	{
+		if (nonzero != t.nonzero || wce != t.wce || wce_count != t.wce_count || dsum.size() != t.dsum.size()) return false;
+		for (size_t i = 0; i < dsum.size(); ++i)
+			if (dsum[i].str() != t.dsum[i].str()) return false;
+		for (size_t i = 0; i < dprod.size(); ++i)
+			if (dprod[i].str() != t.dprod[i].str()) return false;
+		return true;
+	}
+};
+
+// The PTX compiled at an optimisation level on GPU 0 of cu, as a cubin, or "" with the reason in err
+static std::string gpu_compile(Cuda &cu, const std::string &ptx, int level, std::string &err)
+{
+	char log[8192] = "";
+	int keys[3] = {7 /* CU_JIT_OPTIMIZATION_LEVEL */, 5 /* CU_JIT_ERROR_LOG_BUFFER */, 6 /* its size */};
+	void *vals[3] = {(void *)(size_t)level, log, (void *)(size_t)sizeof log};
+	void *ctx = nullptr, *link = nullptr, *cubin = nullptr;
+	size_t size = 0;
+	int dev = 0;
+	if (cu.cuDeviceGet(&dev, 0) || cu.cuDevicePrimaryCtxRetain(&ctx, dev) || cu.cuCtxSetCurrent(ctx) || cu.cuLinkCreate(3, keys, vals, &link))
+		return err = "no GPU", "";
+	if (cu.cuLinkAddData(link, 1 /* CU_JIT_INPUT_PTX */, (void *)ptx.c_str(), ptx.size() + 1, "sim", 0, nullptr, nullptr) ||
+		cu.cuLinkComplete(link, &cubin, &size))
+		return err = std::string("the PTX does not compile: ") + log, "";
+	std::string image((const char *)cubin, size);
+	cu.cuLinkDestroy(link);
+	return image;
+}
+
+// The kernel on up to ngpu GPUs, the chunks split evenly between them, in
+// batches. ptxas has been seen to miscompile lop3 at optimisation levels above
+// 0, and to crash (circuit_sim's bench/ptxas_bug, driver 610.57 and CUDA
+// 13.3); and on a large circuit it takes long, longer than the run. So the
+// kernel compiled at level 0 starts the run, while a child process compiles
+// it at level opt (a crash kills only the child). When that one is ready it
+// is compared with level 0 on a sample of chunks (unless SIM_GPU_CHECK=0),
+// and runs the batches that are left. The child starts before this process
+// opens the driver, which does not survive a fork.
+static void gpu_run(const GpuCode &C, int ngpu, int opt, uint64_t chunks, GpuTotals &T, double &compile, double &kernel, int &used,
+					std::string &name, std::string &levels)
+{
+	auto secs = [](auto from) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); };
+	const auto t0 = std::chrono::steady_clock::now();
+	int fd[2] = {-1, -1};
+	pid_t child = -1;
+	if (opt > 0 && !pipe(fd) && (child = fork()) == 0)
+	{
+		close(fd[0]);
+		Cuda cu;
+		std::string err, image = cu.open() ? gpu_compile(cu, C.ptx, opt, err) : "";
+		for (size_t at = 0; at < image.size();)
+		{
+			const ssize_t k = write(fd[1], image.data() + at, image.size() - at);
+			if (k <= 0) _exit(1);
+			at += k;
+		}
+		_exit(image.empty());
+	}
+	if (fd[1] >= 0) close(fd[1]);
+	if (opt > 0 && child < 0) opt = 0;
+	Cuda cu;
+	int have = 0;
+	if (!cu.open() || cu.cuDeviceGetCount(&have) || have < 1) die("SIM_GPU: no CUDA driver (libcuda.so.1) or no GPU");
+	ngpu = used = std::min(ngpu, have);
+	{
+		char s[256] = "";
+		int dev = 0;
+		cu.cuDeviceGet(&dev, 0), cu.cuDeviceGetName(s, sizeof s, dev), name = s;
+	}
+	std::string err, image0 = gpu_compile(cu, C.ptx, 0, err);
+	if (image0.empty()) die("SIM_GPU: " + err);
+	std::vector<void *> ctx(ngpu);
+	for (int g = 0; g < ngpu; ++g)
+	{
+		int dev = 0;
+		if (cu.cuDeviceGet(&dev, g) || cu.cuDevicePrimaryCtxRetain(&ctx[g], dev)) die("SIM_GPU: cannot open GPU " + std::to_string(g));
+	}
+	auto build = [&](const std::string &image) {
+		std::vector<void *> fn(ngpu);
+		for (int g = 0; g < ngpu; ++g)
+		{
+			void *mod = nullptr;
+			cu.cuCtxSetCurrent(ctx[g]);
+			if (cu.cuModuleLoadData(&mod, image.data()) || cu.cuModuleGetFunction(&fn[g], mod, "sim")) die("SIM_GPU: the kernel does not load");
+		}
+		return fn;
+	};
+	const std::vector<void *> safe = build(image0);
+	compile = secs(t0);
+
+	// chunks [b, e) on each GPU, its records summed into out
+	const unsigned threads = 256;
+	std::vector<Cuda::Ptr> recs(ngpu, 0), best(ngpu, 0);
+	std::vector<size_t> held(ngpu, 0);
+	const int D = C.digits, P = D * (D + 1) / 2;
+	auto launch = [&](const std::vector<void *> &fn, int gpus, uint64_t begin, uint64_t end, GpuTotals &out) {
+		std::vector<unsigned> grid(gpus);
+		for (int g = 0; g < gpus; ++g)
+		{
+			uint64_t b = begin + (end - begin) * g / gpus, e = begin + (end - begin) * (g + 1) / gpus;
+			grid[g] = (unsigned)std::max<uint64_t>(1, std::min<uint64_t>((e - b + threads - 1) / threads, 4096));
+			const size_t bytes = (size_t)grid[g] * threads / 32 * C.record * 8;
+			cu.cuCtxSetCurrent(ctx[g]);
+			if (held[g] < bytes)
+			{
+				if (recs[g]) cu.cuMemFree(recs[g]);
+				if (cu.cuMemAlloc(&recs[g], bytes)) die("SIM_GPU: out of GPU memory");
+				held[g] = bytes;
+			}
+			// best starts at the largest |e| of out: met in its assignments, and counted there
+			if (!best[g] && cu.cuMemAlloc(&best[g], 8)) die("SIM_GPU: out of GPU memory");
+			cu.cuMemcpyHtoD(best[g], &out.wce, 8);
+			void *args[4] = {&b, &e, &recs[g], &best[g]};
+			if (cu.cuLaunchKernel(fn[g], grid[g], 1, 1, threads, 1, 1, 0, nullptr, args, nullptr)) die("SIM_GPU: the kernel does not start");
+		}
+		if (out.dsum.empty()) out.dsum.assign(D, Big()), out.dprod.assign(P, Big());
+		std::vector<u128> sums(D + P, 0); // of the records, in 128 bits: no record has more than 64
+		for (int g = 0; g < gpus; ++g)
+		{
+			cu.cuCtxSetCurrent(ctx[g]);
+			if (cu.cuCtxSynchronize()) die("SIM_GPU: the kernel failed");
+			std::vector<uint64_t> h((size_t)grid[g] * threads / 32 * C.record);
+			cu.cuMemcpyDtoH(h.data(), recs[g], h.size() * 8);
+			for (size_t w = 0; w < h.size(); w += C.record)
+			{
+				const uint64_t *x = &h[w];
+				out.nonzero += x[0];
+				if (x[1] > out.wce) out.wce = x[1], out.wce_count = 0;
+				if (x[1] == out.wce) out.wce_count += x[2];
+				for (int i = 0; i < D + P; ++i) sums[i] += x[3 + i];
+			}
+		}
+		for (int i = 0; i < D + P; ++i)
+		{
+			Big &to = i < D ? out.dsum[i] : out.dprod[i - D];
+			to.add((uint64_t)sums[i], 0), to.add((uint64_t)(sums[i] >> 64), 64);
+		}
+	};
+	// The child's kernel, loaded and checked: fast is then its functions, or empty if it failed
+	std::vector<void *> fast;
+	std::string got;
+	auto adopt = [&]() {
+		char buf[65536];
+		for (ssize_t k; (k = read(fd[0], buf, sizeof buf)) > 0;) got.append(buf, k);
+		close(fd[0]);
+		int status = 0;
+		waitpid(child, &status, 0);
+		child = -1;
+		if (WIFEXITED(status) && !WEXITSTATUS(status) && !got.empty()) fast = build(got);
+		else if (WIFSIGNALED(status)) fprintf(stderr, "SIM_GPU: ptxas crashed at level %d (signal %d), so level 0 runs\n", opt, WTERMSIG(status));
+		else fprintf(stderr, "SIM_GPU: the kernel did not compile at level %d, so level 0 runs\n", opt);
+		const char *ck = std::getenv("SIM_GPU_CHECK");
+		if (fast.empty() || (ck && !std::atoi(ck))) return;
+		GpuTotals a, b;
+		const uint64_t sample = std::min<uint64_t>(chunks, std::max(1, (1 << 16) >> C.loop)); // 2^21 assignments, or one chunk
+		launch(fast, 1, 0, sample, a), launch(safe, 1, 0, sample, b);
+		if (!(a == b))
+			fprintf(stderr, "SIM_GPU: the kernel compiled at level %d disagrees with level 0 on a sample: ptxas miscompiled it, so level 0 runs\n", opt),
+				fast.clear();
+	};
+	// whether the child is done (adopting its kernel if it has just finished); the time of that counts as setup
+	double checking = 0;
+	auto ready = [&](bool wait) {
+		if (child <= 0) return true;
+		pollfd pf = {fd[0], POLLIN, 0};
+		if (!wait && poll(&pf, 1, 0) <= 0) return false;
+		const auto from = std::chrono::steady_clock::now();
+		adopt();
+		checking += secs(from);
+		return true;
+	};
+	// SIM_GPU_WAIT=1: wait for the child and run all at its level, as before (for measurements)
+	const bool wait = std::getenv("SIM_GPU_WAIT") && std::atoi(std::getenv("SIM_GPU_WAIT"));
+	if (wait) ready(true), compile = secs(t0), checking = 0;
+	{
+		GpuTotals warm; // the first launch loads the module
+		launch(fast.empty() ? safe : fast, ngpu, 0, std::min<uint64_t>(chunks, ngpu), warm);
+	}
+	// While the child compiles, batches of about a 64th of the run (but no fewer chunks than fill
+	// the GPUs) at level 0; then the rest in one launch, at the level that is best by then
+	const uint64_t batch = std::max<uint64_t>(chunks / 64, (uint64_t)ngpu * 4096 * threads);
+	const auto t1 = std::chrono::steady_clock::now();
+	uint64_t switched = chunks;
+	for (uint64_t b = 0; b < chunks;)
+	{
+		const bool done = ready(false);
+		if (done && !fast.empty()) switched = b;
+		const uint64_t e = done ? chunks : std::min(chunks, b + batch);
+		launch(switched <= b ? fast : safe, ngpu, b, e, T);
+		b = e;
+	}
+	kernel = secs(t1) - checking, compile += checking;
+	if (child > 0) kill(child, SIGKILL), waitpid(child, nullptr, 0), close(fd[0]);
+	char note[160];
+	if (opt == 0) snprintf(note, sizeof note, "level 0");
+	else if (switched == 0) snprintf(note, sizeof note, "level %d", opt);
+	else if (switched < chunks) snprintf(note, sizeof note, "level 0 for %.0f%% of it, then level %d", 100.0 * switched / chunks, opt);
+	else snprintf(note, sizeof note, "level 0 (level %d %s)", opt, fast.empty() && got.empty() ? "not ready in time" : "not used");
+	levels = note;
+	for (int g = 0; g < ngpu; ++g)
+		if (recs[g]) cu.cuCtxSetCurrent(ctx[g]), cu.cuMemFree(recs[g]), cu.cuMemFree(best[g]);
+}
+
 int main(int argc, char **argv)
 {
 	std::vector<const char *> files;
@@ -2108,8 +2785,12 @@ int main(int argc, char **argv)
 	const auto t0 = std::chrono::steady_clock::now();
 	auto secs = [](auto from) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); };
 	const Miter m = read(files);
-	const Target tg = target();
-	const Mapped mp = map(m, tg);
+	// SIM_GPU: the cover of AVX-512, three inputs an instruction
+	const char *gpu_env = std::getenv("SIM_GPU");
+	const int gpus = gpu_env ? std::atoi(gpu_env) : 0;
+	if (gpus > 0 && asm_out) die("--asm writes the code of the CPU: not with SIM_GPU");
+	const Target tg = gpus > 0 ? Target{"GPU", 32, 8, 3, {TERN}} : target();
+	Mapped mp = map(m, tg);
 	if (asm_out)
 	{
 		const char *const c = remark;
@@ -2140,7 +2821,38 @@ int main(int argc, char **argv)
 	const int n = mp.n, free_inputs = m.n_inputs - n, K = m.e.size();
 	const int W = tg.words, lane_bits = 6 + __builtin_ctz(W);
 	printf("inputs %d (%d enumerated), error bits %d, ANDs %d\n", m.n_inputs, n, K, mp.ands);
-	if (n > 40) die(std::to_string(n) + " inputs to enumerate: at most 40");
+	// (the counts are 64-bit: a sum of 2^48 products of two digits of seven bits, or of eight on the GPU, still fits)
+	if (n > 48) die(std::to_string(n) + " inputs to enumerate: at most 48");
+	if (gpus > 0)
+	{
+		if (K > 64) die("SIM_GPU: at most 64 error bits");
+		const char *loop_env = std::getenv("SIM_GPU_LOOP"), *opt_env = std::getenv("SIM_GPU_OPT");
+		const GpuCode C = gpu_code(mp, loop_env ? std::atoi(loop_env) : -1);
+		if (const char *keep = std::getenv("SIM_GPU_PTX")) std::ofstream(keep) << C.ptx;
+		const uint64_t chunks = 1ull << (std::max(0, n - 5) - C.loop);
+		GpuTotals T;
+		double compile = 0, kernel = 0;
+		int used = 0;
+		std::string name, levels;
+		gpu_run(C, gpus, opt_env ? std::atoi(opt_env) : 4, chunks, T, compile, kernel, used, name, levels);
+		printf("GPU: %d x %s: %zu lop3 for the gates, 32 assignments a word, %d words a thread; %.0f%% of the instructions a word by the schedule\n",
+			   used, name.c_str(), mp.ops.size(), 1 << C.loop, 100 * C.share);
+		printf("setup %.3f s, of it compiling %.3f s; simulated in %.4f s, the kernel compiled at %s\n", secs(t0) - kernel, compile, kernel,
+			   levels.c_str());
+		Big sum_abs, sum_sq, worst, errors, at_worst;
+		for (int d = 0, p = 0; d < C.digits; ++d)
+		{
+			sum_abs = sum_abs.plus(T.dsum[d].shl(8 * d));
+			for (int f = d; f < C.digits; ++f, ++p) sum_sq = sum_sq.plus(T.dprod[p].shl(8 * (d + f) + (d != f)));
+		}
+		worst.add(T.wce, 0), errors.add(T.nonzero, 0), at_worst.add(T.wce_count, 0);
+		const double total = std::ldexp(1.0, n);
+		printf("wce %s  pwce %.10g  pe %.10g  mae %.10g  mse %.10g\n", worst.str().c_str(), T.wce_count / total, T.nonzero / total,
+			   sum_abs.value() / total, sum_sq.value() / total);
+		printf("counts: nonzero %s  sum_abs %s  sum_sq %s  wce_count %s\n", errors.shl(free_inputs).str().c_str(),
+			   sum_abs.shl(free_inputs).str().c_str(), sum_sq.shl(free_inputs).str().c_str(), at_worst.shl(free_inputs).str().c_str());
+		return 0;
+	}
 	int threads = 1;
 	if (const char *s = std::getenv("SIM_THREADS")) threads = std::max(1, std::atoi(s));
 	// a table is filled in the order of the blocks, which only one thread keeps
@@ -2149,6 +2861,23 @@ int main(int argc, char **argv)
 		if (threads == 1) table_mb = std::atof(s);
 	const char *on = std::getenv("SIM_CACHE");
 	const bool cache = !on || std::atoi(on);
+	// the inputs inside a register: a trial where the run is long enough to pay for it, or SIM_INSIDE
+	if (n > lane_bits)
+	{
+		const int last = n - lane_bits; // a run may start at input 0 .. last
+		const char *given = std::getenv("SIM_INSIDE");
+		const int want = given ? std::atoi(given) : -1;
+		const bool trial = want < 0 && (given || (1ull << last) >= (uint64_t)threads * (last + 1) * SAMPLE * 256);
+		double cost = 1;
+		const int first = trial ? inside_trial(mp, tg, K, cost) : std::max(0, std::min(want, last));
+		if (first) inputs_first(mp, first, lane_bits);
+		if (!trial && given) printf("inside a register: inputs %d to %d (SIM_INSIDE)\n", mp.in[0], mp.in[lane_bits - 1]);
+		else if (trial && first)
+			printf("inside a register: inputs %d to %d, the cheapest of %d choices in a trial of %d blocks each (the first %d inputs: %.2f times the cost)\n",
+				   mp.in[0], mp.in[lane_bits - 1], last + 1, (int)SAMPLE, lane_bits, cost);
+		else if (trial)
+			printf("inside a register: the first %d inputs, which a trial of %d choices on %d blocks each leaves in place\n", lane_bits, last + 1, (int)SAMPLE);
+	}
 	Jit jit(tg);
 	const char *show = std::getenv("SIM_CACHE_SCHEDULE");
 	const Schedule P = schedule(mp, tg, jit, cache, table_mb * 1048576.0, show ? std::atoi(show) : 0);

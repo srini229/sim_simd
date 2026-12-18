@@ -28,7 +28,8 @@ while read -r wce nonzero sum_abs sum_sq wce_count files; do
 	paths=
 	for f in $files; do paths="$paths cases/$f"; done
 	for setting in "" "SIM_CACHE=0" "SIM_CACHE_MB=0" "SIM_CACHE_MB=0.01" "SIM_THREADS=2" \
-		"SIM_THREADS=3 SIM_CACHE=0" "SIM_THREADS=64" "SIM_CACHE_SCHEDULE=2"; do
+		"SIM_THREADS=3 SIM_CACHE=0" "SIM_THREADS=64" "SIM_CACHE_SCHEDULE=2" "SIM_INSIDE=-1" \
+		"SIM_INSIDE=3 SIM_THREADS=2"; do
 		runs=$((runs + 1))
 		out=$(env $setting "$SIM" $paths 2>&1)
 		status=$?
@@ -57,6 +58,10 @@ done < bad/expected
 	fail "sim cases/cones.cnf" "the schedule took no table, so no table was tested"
 SIM_THREADS=3 "$SIM" cases/cones.cnf | grep -q 'on 3 threads' ||
 	fail "SIM_THREADS=3 sim cases/cones.cnf" "the run was not on 3 threads"
+SIM_INSIDE=-1 "$SIM" cases/mult8.cnf | grep -q '^inside a register: .* trial' ||
+	fail "SIM_INSIDE=-1 sim cases/mult8.cnf" "there was no trial of the inputs inside a register"
+SIM_INSIDE=3 "$SIM" cases/mult8.cnf | grep -q '^inside a register: inputs 3 to ' ||
+	fail "SIM_INSIDE=3 sim cases/mult8.cnf" "the inputs inside a register were not those from input 3"
 "$SIM" cases/free_counted.cnf | grep -q '^inputs 76 (6 enumerated)' ||
 	fail "sim cases/free_counted.cnf" "the free inputs were not left out"
 

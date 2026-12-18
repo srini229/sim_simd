@@ -314,24 +314,32 @@ these four kernels right.
 | `SIM_GPU_LOOP=<q>` | `2^q` words a thread (default 4) |
 | `SIM_GPU_PTX=<file>` | also writes the kernel to a file |
 
-**Times.** These are the examples of Section 5 on NVIDIA RTX A5000 GPUs,
-as whole runs and, in brackets, the enumeration alone. The driver's cache
-of compiled kernels was off (`CUDA_CACHE_DISABLE=1`).
+**Times.** These are the examples of Section 5 on NVIDIA RTX A5000 GPUs
+and on one NVIDIA GeForce RTX 4080, as whole runs and, in brackets, the
+enumeration alone. The driver's cache of compiled kernels was off
+(`CUDA_CACHE_DISABLE=1`).
 
-| Run | One GPU | Two GPUs | 24 threads of a Ryzen 9 7900X, AVX-512 |
-|---|---|---|---|
-| `add16` | 0.7 s (0.04 s) | 0.7 s (0.007 s) | 0.04 s |
-| `mult16` | 0.9 s (0.11 s) | 0.9 s (0.012 s) | 0.10 s |
-| `log2` | 18 s (7.6 s) | 14 s (3.8 s) | 4.1 s |
-| `mult20` | 5.6 s (4.7 s) | 3.3 s (2.4 s) | 27 s |
+| Run | One A5000 | Two A5000 | One RTX 4080 | 24 threads of a Ryzen 9 7900X, AVX-512 |
+|---|---|---|---|---|
+| `add16` | 0.7 s (0.04 s) | 0.7 s (0.007 s) | 0.3 to 1.0 s (0.03 s) | 0.04 s |
+| `mult16` | 0.9 s (0.11 s) | 0.9 s (0.012 s) | 0.4 to 1.0 s (0.07 s) | 0.10 s |
+| `log2` | 18 s (7.6 s) | 14 s (3.8 s) | 12 s (5.5 s) | 4.1 s |
+| `mult20` | 5.6 s (4.7 s) | 3.3 s (2.4 s) | 3.1 to 3.8 s (2.6 s) | 27 s |
 
-The GPUs are in a machine with a Xeon Silver 4514Y, which compiles the
+The A5000 are in a machine with a Xeon Silver 4514Y, which compiles the
 kernels. On `add16` and `mult16` nearly all of the run is this compiling,
 0.6 s or more. On `mult20` two GPUs are eight times as fast as the 24
 threads. On `log2` they lose: its kernel has 36 000 `lop3` and takes 9.6 s
 to compile at level 0 and 28 s at level 4, so the whole run is at level 0.
 With `SIM_GPU_WAIT=1` the enumeration of `log2` takes 2.0 s, but the run
 31 s.
+
+The RTX 4080 is in a machine with a Core i7-12700 and a later driver
+(620.70 against 610.57). Its enumeration of `mult20` takes 2.6 s, against
+4.7 s on one A5000, so one RTX 4080 is nearly as fast as the two A5000
+together. The compiling was less steady there: for `mult16` it took 0.3 s
+in one session and 0.6 to 0.9 s in others, and the table gives the whole
+runs as a range for that reason. The machine also serves as a desktop.
 
 ## 5. Examples
 
@@ -735,7 +743,9 @@ The other 30, the 25 of `dec` and five of `i2c`, have an error of more than
 only 34 s of that is the enumeration: each run first compiles its kernel,
 which takes 0.6 s for a small miter and 8 s for one of `log2`. So only the
 ten pairs of `log2` gain, at 122 s in place of 341 s. The other 234 pairs
-take 187 s, against 56 s on one core with AVX-512.
+take 187 s, against 56 s on one core with AVX-512. On one RTX 4080 the 244
+runs take 284 s, and 53 s of that is the enumeration; on one A5000 they
+take 332 s and 73 s.
 
 **VACSEM itself.** To compare with VACSEM's own results, build and run it
 as its README describes. It computes the error rate and the mean error
@@ -821,7 +831,7 @@ one thread. Nearly all of it goes to the 89 circuits of 32 inputs.
 On two RTX A5000 (`SIM_GPU=2`), all 552 circuits give the same counts, but
 the runs take 410 s. The enumeration is 4 s of that, and the rest is the
 0.6 s that each run needs to compile its kernel. For miters of this size a
-GPU is a loss.
+GPU is a loss. One RTX 4080 takes 389 s, with 5 s for the enumeration.
 
 ## 9. Tests
 
@@ -954,9 +964,11 @@ The last lines are not failures. In those runs `sim` found the kernel of
 the compiler wrong, ran the kernel of level 0, and gave the right counts
 (Section 4). They list what the compiler of this driver gets wrong. The two
 examples are `mult16` on one GPU and `mult20` on two, where the kernel of
-level 4 takes over during the run. Beyond these, the 796 miters of Sections
-7 and 8 with at most 64 error bits were run by hand: they give the counts
-of the processor on one GPU and on two.
+level 4 takes over during the run. On one RTX 4080 with driver 620.70 the
+330 runs take a minute and a half, and none of them leaves its kernel.
+Beyond these, the 796 miters of Sections 7 and 8 with at most 64 error bits
+were run by hand: they give the counts of the processor on one GPU and on
+two.
 
 **On GitHub.** `.github/workflows/check.yml` runs on each push to `main`
 and on each pull request, unless only `.md` files changed. It has four

@@ -1,6 +1,6 @@
 # make          builds sim
 # make check    runs the small examples and checks their results
-# make test     runs the unit tests of tests/: 55 circuits under each setting, and inputs that sim must refuse
+# make test     runs the unit tests of tests/: 58 circuits under each setting, and inputs that sim must refuse
 # make test-all the same, and once more on three other builds of sim.cc (see tests/Makefile)
 # make listing  checks the assembly file that sim --asm writes, on the circuits of the unit tests (needs python3)
 # make fuzz     random circuits against a reference (needs python3)

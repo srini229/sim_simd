@@ -29,7 +29,7 @@ while read -r wce nonzero sum_abs sum_sq wce_count files; do
 	for f in $files; do paths="$paths cases/$f"; done
 	for setting in "" "SIM_CACHE=0" "SIM_CACHE_MB=0" "SIM_CACHE_MB=0.01" "SIM_THREADS=2" \
 		"SIM_THREADS=3 SIM_CACHE=0" "SIM_THREADS=64" "SIM_CACHE_SCHEDULE=2" "SIM_INSIDE=-1" \
-		"SIM_INSIDE=3 SIM_THREADS=2"; do
+		"SIM_INSIDE=3 SIM_THREADS=2" "SIM_PAIRS=0" "SIM_PAIRS=2 SIM_THREADS=2"; do
 		runs=$((runs + 1))
 		out=$(env $setting "$SIM" $paths 2>&1)
 		status=$?

@@ -787,6 +787,22 @@ def write_cases(folder):
     s.cnf("always_zero", c)
     s.verilog("always_zero", c)
 
+    # Most error bits the constant 0, and a negative error in some blocks only: the sign is an AND of
+    # inputs far apart, so whichever inputs are inside a register, a block has a negative error only where
+    # the others of the four are 1. The second bit from the top is the sign too and bit 0 is 1 under it,
+    # so the largest |e| is a negative error of fewer bits, with bits where e has the constant 0.
+    for name, n, K, at in (("zero_slices", 14, 8, (0, 2, 5)), ("zero_slices_wide", 13, 70, (0, 33, 65))):
+        c = Circuit(n)
+        far = [0, n // 3, 2 * n // 3, n - 1]
+        rest = [i for i in range(n) if i not in far]
+        f = [c.g("xor3", *rest[:3]), c.g("xor2", c.g("and3", *rest[3:6]), rest[6]), c.g("xor3" if n == 14 else "xor2", *rest[7:])]
+        sign, zero = c.g("and4", *far), c.g("tie0")
+        c.outs = [zero] * (K - 2) + [sign, sign]
+        c.outs[at[0]], c.outs[at[1]], c.outs[at[2]] = c.g("or2", sign, f[0]), f[1], f[2]
+        s.cnf(name, c)
+        if K == 8:
+            s.verilog(name, c)
+
     # c n_outputs: the sign far above the other bits, and no sign at all
     c = random_circuit(R(14), 10, 70, 6, any_function())
     s.cnf("sign_gap", c, sign="gap")

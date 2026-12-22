@@ -36,7 +36,9 @@
 // memory the tables may take (1024; 0: no tables; with more than one thread
 // there are none); SIM_CACHE_SCHEDULE=1 prints the schedule (2: every instruction too).
 // SIM_PAIRS=1 takes the sums of |e| and e^2 from the counts of pairs of error
-// bits also on a processor with GFNI, where they come from digits of seven bits.
+// bits also on a processor with GFNI, where they come from digits of seven bits,
+// or from the pairs in the blocks where few bits of the error are set (0: from
+// the digits in every block; 2: from the pairs in every block).
 // SIM_INSIDE=<w>: the inputs inside a register are input w and those after it
 // (0: the first ones of the file). Without it, or with a negative w, a trial
 // chooses them where the run is long enough to pay for it (see inside_trial).
@@ -1412,6 +1414,12 @@ struct Jit
 
 // an unsigned integer of any size: the sums of |e| and e^2 pass 128 bits on wide outputs
 #if defined(__x86_64__)
+#ifndef PAIR_COST_256
+#define PAIR_COST_256 12
+#endif
+#ifndef PAIR_COST_512
+#define PAIR_COST_512 8
+#endif
 // The metrics of a block on 256-bit registers, for a register of four words on a
 // processor with AVX2 and GFNI. The sum of e^2 from the ones of every pair
 // a[i] & a[j] costs K (K + 1) / 2 counts a block. Here the K slices of |e|
@@ -1421,19 +1429,78 @@ struct Jit
 // of |e| is then the sum of the digits (vpsadbw) and the sum of e^2 is made of
 // the sums of the products of two digits (vpmaddubsw, which takes one factor as
 // signed: hence seven bits and not eight). All sums are integers and exact.
+//
+// Two things make a block cheaper. An error bit that is the constant 0 has a
+// slice of e that is 0 everywhere, and in a block without a negative error
+// |e| is e, so only the other slices are read there. And where few slices of
+// |e| are set on a block, the ones of their pairs are fewer instructions than
+// the digits after all: each block takes the cheaper of the two by the costs
+// below, and the totals of both add up at the end. A block that has every
+// slice read and takes the digits keeps the loops over all K slices.
 struct DigitSums
 {
 	const int K, ND, NP;			 // slices of |e|, digits, pairs of digits d <= f
 	uint64_t *mem;					 // registers: a[K], D[8 ND], s32[NP], d64[ND]
 	std::vector<uint64_t> sum, prod; // the totals of a digit and of a pair, after finish()
 	uint32_t pending = 0;			 // blocks in s32 since the last flush
-	std::vector<char> live;			 // the digits not 0 on every assignment of a block
+	std::vector<char> live;			 // the digits to sum on a block: those not 0 on every assignment, or none
+	// what a digit, a product of two digits and a pair of slices cost a block, in instructions
+	enum { DIGIT_COST = 40, PRODUCT_COST = 24, PAIR_COST = PAIR_COST_256 };
+	// A block with no negative error has |e| = e, and a slice of e that is the constant 0 is then not read.
+	// Where few slices are set on a block, the sums come from the ones of the slices and of their pairs,
+	// as without digits: slice i alone gives the sum of |e| and 2^(2i) of the sum of e^2, and a pair
+	// i < j gives 2^(i + j + 1), so the pairs of one i + j share a total.
+	std::vector<int> nz, zs, at, lv;   // the slices that are not the constant 0 and those that are; where
+									   // the slices of each digit begin in nz; the slices set on a block
+	std::vector<int> most;			   // by the digits alive: up to this many pairs are counted in their place
+	std::vector<uint64_t> alone, both; // the ones of slice i, and of the pairs i < j by i + j
+	bool pairs, dirty = false;		   // pairs are counted at all; a[k] of a slice k in zs may not be 0
+	int miss = 0, rest = 0;			   // after a block that took the digits, the slices are not looked at for a while
+	std::vector<int> all;			   // every slice
+	std::vector<const uint64_t *> slot; // where the slices in nz are, from the first block on
+	bool wz = false;				   // the largest |e| so far has a bit at a slice in zs
 
-	explicit DigitSums(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0), live(ND, 0)
+	// mode: 0 never counts pairs, 2 always does, any other value takes the cheaper by the costs; can: the processor can count them
+	void slices(const std::vector<char> &zero, int mode, bool can)
+	{
+		for (int k = 0; k < K; ++k) (zero[k] ? zs : nz).push_back(k), all.push_back(k);
+		at.assign(ND + 1, 0);
+		for (int k : nz) ++at[k / 7 + 1];
+		for (int d = 0; d < ND; ++d) at[d + 1] += at[d];
+		lv.assign(K, 0), alone.assign(K, 0), both.assign(2 * K, 0);
+		pairs = can && mode != 0;
+		for (int d = 0; d <= ND; ++d) most.push_back(mode == 2 ? INT_MAX : (d * DIGIT_COST + d * (d + 1) / 2 * PRODUCT_COST) / PAIR_COST);
+	}
+	// whether w has a bit from lo up to hi - 1
+	static bool bits(const std::vector<uint64_t> &w, int lo, int hi)
+	{
+		while (lo < hi)
+		{
+			const int end = std::min(hi, (lo | 63) + 1); // within one word
+			uint64_t m = ~0ull << (lo & 63);
+			if (end & 63) m &= ~(~0ull << (end & 63));
+			if (w[lo >> 6] & m) return true;
+			lo = end;
+		}
+		return false;
+	}
+	// the totals of the pairs into ones[i * K + j], i <= j: those of one i + j go to one pair of that sum
+	void pairs_into(std::vector<uint64_t> &ones) const
+	{
+		for (int i = 0; i < K; ++i) ones[(size_t)i * K + i] += alone[i];
+		for (int s = 1; s <= 2 * K - 3; ++s)
+		{
+			const int i = std::max(0, s - (K - 1));
+			ones[(size_t)i * K + s - i] += both[s];
+		}
+	}
+
+	DigitSums(int k, const std::vector<char> &zero, int mode) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0), live(ND, 0)
 	{
 		const size_t bytes = (size_t)(K + 9 * ND + NP) * 32;
 		mem = (uint64_t *)std::aligned_alloc(32, bytes);
 		std::memset(mem, 0, bytes);
+		slices(zero, mode, true);
 	}
 	~DigitSums() { std::free(mem); }
 	DigitSums(const DigitSums &) = delete;
@@ -1467,34 +1534,11 @@ struct DigitSums
 		const __m256i *d64 = (const __m256i *)mem + K + 8 * ND + NP;
 		for (int d = 0; d < ND; ++d) sum[d] = sum64(d64[d]);
 	}
-	// one block: E[k] is slice k of e (two's complement, the sign at K - 1), valid the assignments that count
-	__attribute__((target("avx2,gfni,popcnt")))
-	void block(const uint64_t *const *E, const uint64_t *valid, uint64_t &nonzero, std::vector<uint64_t> &wce, uint64_t &wce_count,
-			   std::vector<uint64_t> &big)
+	// the digits alive on the block, their sums and the sums of their products
+	__attribute__((target("avx2,gfni"))) __attribute__((always_inline)) inline void digits()
 	{
 		__m256i *a = (__m256i *)mem, *D = a + K, *s32 = D + 8 * ND, *d64 = s32 + NP;
-		const __m256i zero = _mm256_setzero_si256(), val = _mm256_loadu_si256((const __m256i *)valid);
-		__m256i any = zero;
-		for (int k = 0; k < K; ++k) any = _mm256_or_si256(any, _mm256_loadu_si256((const __m256i *)E[k]));
-		any = _mm256_and_si256(any, val);
-		if (_mm256_testz_si256(any, any)) return;
-		nonzero += ones(any);
-		// |e| = (e ^ s) + s: x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
-		const __m256i sg = _mm256_loadu_si256((const __m256i *)E[K - 1]);
-		__m256i carry = _mm256_and_si256(sg, val);
-		for (int k = 0; k < K; ++k)
-		{
-			const __m256i x = _mm256_and_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *)E[k]), sg), val);
-			a[k] = _mm256_xor_si256(x, carry);
-			carry = _mm256_and_si256(carry, x);
-		}
-		// the digits that are not 0 on every assignment of the block: only they are transposed and summed
-		for (int d = 0; d < ND; ++d)
-		{
-			__m256i t = a[7 * d];
-			for (int k = 7 * d + 1; k < 7 * d + 7 && k < K; ++k) t = _mm256_or_si256(t, a[k]);
-			live[d] = !_mm256_testz_si256(t, t);
-		}
+		const __m256i zero = _mm256_setzero_si256();
 		// the digits. The transpose puts the slice of byte j of a word at bit 7 - j, so byte 0 is the
 		// empty eighth slice and byte j is slice 7d + 7 - j. Byte p of the result is assignment p of the eight.
 		const __m256i ident = _mm256_set1_epi64x((long long)0x8040201008040201ull), one16 = _mm256_set1_epi16(1);
@@ -1536,40 +1580,193 @@ struct DigitSums
 			}
 		}
 		if (++pending == 4096) flush();
+	}
+	// one block: E[k] is slice k of e (two's complement, the sign at K - 1), valid the assignments that count
+	__attribute__((target("avx2,gfni,popcnt")))
+	void block(const uint64_t *const *E, const uint64_t *valid, uint64_t &nonzero, std::vector<uint64_t> &wce, uint64_t &wce_count,
+			   std::vector<uint64_t> &big)
+	{
+		__m256i *const a = (__m256i *)mem;
+		const __m256i zero = _mm256_setzero_si256(), val = _mm256_loadu_si256((const __m256i *)valid);
+		const int K = this->K, ND = this->ND, nn = (int)nz.size();
+		const bool dense = nn == K; // no slice is the constant 0: every block has every slice read
+		const int *const nzp = nz.data(), *const atp = at.data();
+		int *const l = lv.data();
+		char *const alive = live.data();
+		__m256i any = zero;
+		if (slot.empty())
+			for (int q = 0; q < nn; ++q) slot.push_back(E[nzp[q]]); // the same on every block
+		const uint64_t *const *const En = slot.data();
+		for (int q = 0; q < nn; ++q) any = _mm256_or_si256(any, _mm256_loadu_si256((const __m256i *)En[q]));
+		any = _mm256_and_si256(any, val);
+		if (_mm256_testz_si256(any, any)) return;
+		nonzero += ones(any);
+		// The slices of |e|. With look, those that are set on the block are listed in l: where they
+		// are few, the ones of their pairs are fewer instructions than the digits.
+		const __m256i sg = _mm256_loadu_si256((const __m256i *)E[K - 1]);
+		const bool neg = !_mm256_testz_si256(sg, val), look = pairs && !rest;
+		int nl = 0;
+		if (neg)
+		{
+			// |e| = (e ^ s) + s: x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
+			__m256i carry = _mm256_and_si256(sg, val);
+			if (look)
+				for (int k = 0; k < K; ++k)
+				{
+					const __m256i x = _mm256_and_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *)E[k]), sg), val);
+					const __m256i t = _mm256_xor_si256(x, carry);
+					a[k] = t;
+					carry = _mm256_and_si256(carry, x);
+					l[nl] = k, nl += !_mm256_testz_si256(t, t);
+				}
+			else
+				for (int k = 0; k < K; ++k)
+				{
+					const __m256i x = _mm256_and_si256(_mm256_xor_si256(_mm256_loadu_si256((const __m256i *)E[k]), sg), val);
+					a[k] = _mm256_xor_si256(x, carry);
+					carry = _mm256_and_si256(carry, x);
+				}
+			dirty = true;
+		}
+		else
+		{
+			// no negative error: |e| = e, and its slices that are the constant 0 stay at 0 and are not read
+			if (dirty)
+			{
+				for (int k : zs) a[k] = zero;
+				dirty = false;
+			}
+			if (look)
+				for (int q = 0; q < nn; ++q)
+				{
+					const __m256i t = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)En[q]), val);
+					a[nzp[q]] = t;
+					l[nl] = nzp[q], nl += !_mm256_testz_si256(t, t);
+				}
+			else if (dense)
+				for (int k = 0; k < K; ++k) a[k] = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)E[k]), val);
+			else
+				for (int q = 0; q < nn; ++q) a[nzp[q]] = _mm256_and_si256(_mm256_loadu_si256((const __m256i *)En[q]), val);
+		}
+		bool counted = false;
+		if (look)
+		{
+			// The digits alive, from the list, which is in rising order. A memset of alive here would be
+			// a masked store, and the reads of alive after it would wait for it on every block.
+			int digits_alive = 0;
+			for (int i = 0, last = -1; i < nl; ++i)
+			{
+				const int d = l[i] / 7;
+				digits_alive += d != last, last = d;
+			}
+			if (nl * (nl + 1) / 2 > most[digits_alive])
+			{
+				rest = miss = std::min(2 * miss + 1, 63);
+				for (int d = 0, i = 0; d < ND; ++d)
+				{
+					const int from = i;
+					while (i < nl && l[i] < 7 * d + 7) ++i;
+					alive[d] = i > from;
+				}
+			}
+			else
+			{
+				miss = 0, counted = true;
+				uint64_t *const al = alone.data(), *const bo = both.data();
+				for (int i = 0; i < nl; ++i)
+				{
+					const uint64_t *x = mem + 4 * l[i];
+					al[l[i]] += _mm_popcnt_u64(x[0]) + _mm_popcnt_u64(x[1]) + _mm_popcnt_u64(x[2]) + _mm_popcnt_u64(x[3]);
+					for (int j = i + 1; j < nl; ++j)
+					{
+						const uint64_t *y = mem + 4 * l[j];
+						bo[l[i] + l[j]] += _mm_popcnt_u64(x[0] & y[0]) + _mm_popcnt_u64(x[1] & y[1]) + _mm_popcnt_u64(x[2] & y[2]) + _mm_popcnt_u64(x[3] & y[3]);
+					}
+				}
+			}
+		}
+		else
+		{
+			// the digits that are not 0 on every assignment of the block: only they are transposed and summed
+			if (rest) --rest;
+			if (neg || dense)
+				for (int d = 0; d < ND; ++d)
+				{
+					__m256i t = a[7 * d];
+					for (int k = 7 * d + 1; k < 7 * d + 7 && k < K; ++k) t = _mm256_or_si256(t, a[k]);
+					alive[d] = !_mm256_testz_si256(t, t);
+				}
+			else
+				for (int d = 0; d < ND; ++d)
+				{
+					__m256i t = zero;
+					for (int q = atp[d]; q < atp[d + 1]; ++q) t = _mm256_or_si256(t, a[nzp[q]]);
+					alive[d] = !_mm256_testz_si256(t, t);
+				}
+		}
+		if (!counted) digits();
 		// The largest |e|. Few blocks reach the largest so far, so the block is first compared with
 		// it from the top bit down: eq are the assignments that equal it down to bit k. An assignment
 		// with a 1 where it has a 0 is above it, and with none left to equal it the block is done.
+		// Only the slices c that may be set are looked at. Where the largest so far has a bit at a
+		// slice between two of them, no assignment of the block equals it from there on.
+		const int *const c = look ? l : neg ? all.data() : nzp;
+		const int n = look ? nl : neg ? K : nn;
+		const bool gaps = look || (!neg && wz);
 		bool above = false;
 		__m256i eq = val;
-		for (int k = K; k-- > 0;)
-		{
-			const __m256i hit = _mm256_and_si256(eq, a[k]);
-			const bool some = !_mm256_testz_si256(hit, hit);
-			if ((wce[k >> 6] >> (k & 63)) & 1)
+		int hi = K; // the slices from hi up are done
+		if (!look && (neg || dense)) // every slice was read and none is left out: no list and no gap
+			for (int k = K; k-- > 0;)
 			{
-				eq = hit;
-				if (!some) break;
+				const bool some = !_mm256_testz_si256(eq, a[k]);
+				if ((wce[k >> 6] >> (k & 63)) & 1)
+				{
+					eq = _mm256_and_si256(eq, a[k]);
+					if (!some) break;
+				}
+				else if (some)
+				{
+					above = true;
+					break;
+				}
 			}
-			else if (some)
+		else
+			for (int q = n; q-- > 0;)
 			{
-				above = true;
-				break;
+				const int k = c[q];
+				if (gaps && bits(wce, k + 1, hi)) break;
+				hi = k;
+				const __m256i hit = _mm256_and_si256(eq, a[k]);
+				const bool some = !_mm256_testz_si256(hit, hit);
+				if ((wce[k >> 6] >> (k & 63)) & 1)
+				{
+					eq = hit;
+					if (!some) break;
+				}
+				else if (some)
+				{
+					above = true;
+					break;
+				}
 			}
-		}
 		if (!above)
 		{
+			if (gaps && bits(wce, 0, hi)) return; // a bit of the largest so far at a slice that is 0 on the block
 			if (!_mm256_testz_si256(eq, eq)) wce_count += ones(eq);
 			return;
 		}
 		// a new largest |e|: its bits from the top down, and the assignments that have it
-		__m256i most = any;
+		__m256i top = any;
 		std::fill(big.begin(), big.end(), 0);
-		for (int k = K; k-- > 0;)
+		for (int q = n; q-- > 0;)
 		{
-			const __m256i t = _mm256_and_si256(most, a[k]);
-			if (!_mm256_testz_si256(t, t)) most = t, big[k / 64] |= 1ull << (k % 64);
+			const int k = c[q];
+			const __m256i t = _mm256_and_si256(top, a[k]);
+			if (!_mm256_testz_si256(t, t)) top = t, big[k / 64] |= 1ull << (k % 64);
 		}
-		wce = big, wce_count = ones(most);
+		wce = big, wce_count = ones(top), wz = false;
+		for (int k : zs) wz |= (big[k / 64] >> (k % 64)) & 1;
 	}
 };
 
@@ -1584,13 +1781,65 @@ struct DigitSums8
 	uint64_t *mem;					 // registers: a[K], D[8 ND], s32[NP], d64[ND]
 	std::vector<uint64_t> sum, prod; // the totals of a digit and of a pair, after finish()
 	uint32_t pending = 0;			 // blocks in s32 since the last flush
-	std::vector<char> live;			 // the digits not 0 on every assignment of a block
+	std::vector<char> live;			 // the digits to sum on a block: those not 0 on every assignment, or none
+	// the costs as on AVX2, with a pair counted by vpopcntq (AVX-512 VPOPCNTDQ; without it, digits only):
+	// mem has 3 K registers more, for the totals of the pairs
+	enum { DIGIT_COST = 40, PRODUCT_COST = 24, PAIR_COST = PAIR_COST_512 };
+	// A block with no negative error has |e| = e, and a slice of e that is the constant 0 is then not read.
+	// Where few slices are set on a block, the sums come from the ones of the slices and of their pairs,
+	// as without digits: slice i alone gives the sum of |e| and 2^(2i) of the sum of e^2, and a pair
+	// i < j gives 2^(i + j + 1), so the pairs of one i + j share a total.
+	std::vector<int> nz, zs, at, lv;   // the slices that are not the constant 0 and those that are; where
+									   // the slices of each digit begin in nz; the slices set on a block
+	std::vector<int> most;			   // by the digits alive: up to this many pairs are counted in their place
+	std::vector<uint64_t> alone, both; // the ones of slice i, and of the pairs i < j by i + j
+	bool pairs, dirty = false;		   // pairs are counted at all; a[k] of a slice k in zs may not be 0
+	int miss = 0, rest = 0;			   // after a block that took the digits, the slices are not looked at for a while
+	std::vector<int> all;			   // every slice
+	std::vector<const uint64_t *> slot; // where the slices in nz are, from the first block on
+	bool wz = false;				   // the largest |e| so far has a bit at a slice in zs
 
-	explicit DigitSums8(int k) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0), live(ND, 0)
+	// mode: 0 never counts pairs, 2 always does, any other value takes the cheaper by the costs; can: the processor can count them
+	void slices(const std::vector<char> &zero, int mode, bool can)
 	{
-		const size_t bytes = (size_t)(K + 9 * ND + NP) * 64;
+		for (int k = 0; k < K; ++k) (zero[k] ? zs : nz).push_back(k), all.push_back(k);
+		at.assign(ND + 1, 0);
+		for (int k : nz) ++at[k / 7 + 1];
+		for (int d = 0; d < ND; ++d) at[d + 1] += at[d];
+		lv.assign(K, 0), alone.assign(K, 0), both.assign(2 * K, 0);
+		pairs = can && mode != 0;
+		for (int d = 0; d <= ND; ++d) most.push_back(mode == 2 ? INT_MAX : (d * DIGIT_COST + d * (d + 1) / 2 * PRODUCT_COST) / PAIR_COST);
+	}
+	// whether w has a bit from lo up to hi - 1
+	static bool bits(const std::vector<uint64_t> &w, int lo, int hi)
+	{
+		while (lo < hi)
+		{
+			const int end = std::min(hi, (lo | 63) + 1); // within one word
+			uint64_t m = ~0ull << (lo & 63);
+			if (end & 63) m &= ~(~0ull << (end & 63));
+			if (w[lo >> 6] & m) return true;
+			lo = end;
+		}
+		return false;
+	}
+	// the totals of the pairs into ones[i * K + j], i <= j: those of one i + j go to one pair of that sum
+	void pairs_into(std::vector<uint64_t> &ones) const
+	{
+		for (int i = 0; i < K; ++i) ones[(size_t)i * K + i] += alone[i];
+		for (int s = 1; s <= 2 * K - 3; ++s)
+		{
+			const int i = std::max(0, s - (K - 1));
+			ones[(size_t)i * K + s - i] += both[s];
+		}
+	}
+
+	DigitSums8(int k, const std::vector<char> &zero, int mode) : K(k), ND((k + 6) / 7), NP(ND * (ND + 1) / 2), sum(ND, 0), prod(NP, 0), live(ND, 0)
+	{
+		const size_t bytes = (size_t)(4 * K + 9 * ND + NP) * 64;
 		mem = (uint64_t *)std::aligned_alloc(64, bytes);
 		std::memset(mem, 0, bytes);
+		slices(zero, mode, __builtin_cpu_supports("avx512vpopcntdq"));
 	}
 	~DigitSums8() { std::free(mem); }
 	DigitSums8(const DigitSums8 &) = delete;
@@ -1620,35 +1869,26 @@ struct DigitSums8
 		flush();
 		const __m512i *d64 = (const __m512i *)mem + K + 8 * ND + NP;
 		for (int d = 0; d < ND; ++d) sum[d] = (uint64_t)_mm512_reduce_add_epi64(d64[d]);
+		const __m512i *al = d64 + ND, *bo = al + K;
+		for (int i = 0; i < K; ++i) alone[i] = (uint64_t)_mm512_reduce_add_epi64(al[i]);
+		for (int i = 0; i < 2 * K; ++i) both[i] = (uint64_t)_mm512_reduce_add_epi64(bo[i]);
 	}
-	// one block: E[k] is slice k of e (two's complement, the sign at K - 1), valid the assignments that count
-	__attribute__((target("avx512f,avx512bw,gfni,popcnt")))
-	void block(const uint64_t *const *E, const uint64_t *valid, uint64_t &nonzero, std::vector<uint64_t> &wce, uint64_t &wce_count,
-			   std::vector<uint64_t> &big)
+	// the ones of the nl slices l and of their pairs
+	__attribute__((target("avx512f,avx512vpopcntdq"))) void count(const int *l, int nl)
+	{
+		__m512i *a = (__m512i *)mem, *al = a + K + 9 * ND + NP, *bo = al + K;
+		for (int i = 0; i < nl; ++i)
+		{
+			const __m512i x = a[l[i]];
+			al[l[i]] = _mm512_add_epi64(al[l[i]], _mm512_popcnt_epi64(x));
+			for (int j = i + 1; j < nl; ++j) bo[l[i] + l[j]] = _mm512_add_epi64(bo[l[i] + l[j]], _mm512_popcnt_epi64(_mm512_and_si512(x, a[l[j]])));
+		}
+	}
+	// the digits alive on the block, their sums and the sums of their products
+	__attribute__((target("avx512f,avx512bw,gfni"))) __attribute__((always_inline)) inline void digits()
 	{
 		__m512i *a = (__m512i *)mem, *D = a + K, *s32 = D + 8 * ND, *d64 = s32 + NP;
-		const __m512i zero = _mm512_setzero_si512(), val = _mm512_loadu_si512(valid);
-		__m512i any = zero;
-		for (int k = 0; k < K; ++k) any = _mm512_or_si512(any, _mm512_loadu_si512(E[k]));
-		any = _mm512_and_si512(any, val);
-		if (!_mm512_test_epi64_mask(any, any)) return;
-		nonzero += ones(any);
-		// |e| = (e ^ s) + s: x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
-		const __m512i sg = _mm512_loadu_si512(E[K - 1]);
-		__m512i carry = _mm512_and_si512(sg, val);
-		for (int k = 0; k < K; ++k)
-		{
-			const __m512i x = _mm512_ternarylogic_epi64(_mm512_loadu_si512(E[k]), sg, val, 0x28); // (e ^ s) & valid
-			a[k] = _mm512_xor_si512(x, carry);
-			carry = _mm512_and_si512(carry, x);
-		}
-		// the digits that are not 0 on every assignment of the block: only they are transposed and summed
-		for (int d = 0; d < ND; ++d)
-		{
-			__m512i t = a[7 * d];
-			for (int k = 7 * d + 1; k < 7 * d + 7 && k < K; ++k) t = _mm512_or_si512(t, a[k]);
-			live[d] = _mm512_test_epi64_mask(t, t) != 0;
-		}
+		const __m512i zero = _mm512_setzero_si512();
 		// the digits: byte 0 of a word is the empty eighth slice and byte j is slice 7d + 7 - j, as on AVX2
 		const __m512i ident = _mm512_set1_epi64((long long)0x8040201008040201ull), one16 = _mm512_set1_epi16(1);
 		for (int d = 0; d < ND; ++d)
@@ -1689,34 +1929,183 @@ struct DigitSums8
 			}
 		}
 		if (++pending == 4096) flush();
-		// the largest |e|: the block against the largest so far, from the top bit down, as on AVX2
-		bool above = false;
-		__m512i eq = val;
-		for (int k = K; k-- > 0;)
+	}
+	// one block: E[k] is slice k of e (two's complement, the sign at K - 1), valid the assignments that count
+	__attribute__((target("avx512f,avx512bw,gfni,popcnt")))
+	void block(const uint64_t *const *E, const uint64_t *valid, uint64_t &nonzero, std::vector<uint64_t> &wce, uint64_t &wce_count,
+			   std::vector<uint64_t> &big)
+	{
+		__m512i *const a = (__m512i *)mem;
+		const __m512i zero = _mm512_setzero_si512(), val = _mm512_loadu_si512(valid);
+		const int K = this->K, ND = this->ND, nn = (int)nz.size();
+		const bool dense = nn == K; // no slice is the constant 0: every block has every slice read
+		const int *const nzp = nz.data(), *const atp = at.data();
+		int *const l = lv.data();
+		char *const alive = live.data();
+		__m512i any = zero;
+		if (slot.empty())
+			for (int q = 0; q < nn; ++q) slot.push_back(E[nzp[q]]); // the same on every block
+		const uint64_t *const *const En = slot.data();
+		for (int q = 0; q < nn; ++q) any = _mm512_or_si512(any, _mm512_loadu_si512(En[q]));
+		any = _mm512_and_si512(any, val);
+		if (!_mm512_test_epi64_mask(any, any)) return;
+		nonzero += ones(any);
+		// The slices of |e|. With look, those that are set on the block are listed in l: where they
+		// are few, the ones of their pairs are fewer instructions than the digits.
+		const __m512i sg = _mm512_loadu_si512(E[K - 1]);
+		const bool neg = _mm512_test_epi64_mask(sg, val) != 0, look = pairs && !rest;
+		int nl = 0;
+		if (neg)
 		{
-			const bool some = _mm512_test_epi64_mask(eq, a[k]);
-			if ((wce[k >> 6] >> (k & 63)) & 1)
+			// |e| = (e ^ s) + s: x = e ^ s is 0 at the sign's position, whose bit of |e| is the carry
+			__m512i carry = _mm512_and_si512(sg, val);
+			if (look)
+				for (int k = 0; k < K; ++k)
+				{
+					const __m512i x = _mm512_ternarylogic_epi64(_mm512_loadu_si512(E[k]), sg, val, 0x28);
+					const __m512i t = _mm512_xor_si512(x, carry);
+					a[k] = t;
+					carry = _mm512_and_si512(carry, x);
+					l[nl] = k, nl += _mm512_test_epi64_mask(t, t) != 0;
+				}
+			else
+				for (int k = 0; k < K; ++k)
+				{
+					const __m512i x = _mm512_ternarylogic_epi64(_mm512_loadu_si512(E[k]), sg, val, 0x28);
+					a[k] = _mm512_xor_si512(x, carry);
+					carry = _mm512_and_si512(carry, x);
+				}
+			dirty = true;
+		}
+		else
+		{
+			// no negative error: |e| = e, and its slices that are the constant 0 stay at 0 and are not read
+			if (dirty)
 			{
-				eq = _mm512_and_si512(eq, a[k]);
-				if (!some) break;
+				for (int k : zs) a[k] = zero;
+				dirty = false;
 			}
-			else if (some)
+			if (look)
+				for (int q = 0; q < nn; ++q)
+				{
+					const __m512i t = _mm512_and_si512(_mm512_loadu_si512(En[q]), val);
+					a[nzp[q]] = t;
+					l[nl] = nzp[q], nl += _mm512_test_epi64_mask(t, t) != 0;
+				}
+			else if (dense)
+				for (int k = 0; k < K; ++k) a[k] = _mm512_and_si512(_mm512_loadu_si512(E[k]), val);
+			else
+				for (int q = 0; q < nn; ++q) a[nzp[q]] = _mm512_and_si512(_mm512_loadu_si512(En[q]), val);
+		}
+		bool counted = false;
+		if (look)
+		{
+			// The digits alive, from the list, which is in rising order. A memset of alive here would be
+			// a masked store, and the reads of alive after it would wait for it on every block.
+			int digits_alive = 0;
+			for (int i = 0, last = -1; i < nl; ++i)
 			{
-				above = true;
-				break;
+				const int d = l[i] / 7;
+				digits_alive += d != last, last = d;
+			}
+			if (nl * (nl + 1) / 2 > most[digits_alive])
+			{
+				rest = miss = std::min(2 * miss + 1, 63);
+				for (int d = 0, i = 0; d < ND; ++d)
+				{
+					const int from = i;
+					while (i < nl && l[i] < 7 * d + 7) ++i;
+					alive[d] = i > from;
+				}
+			}
+			else
+			{
+				miss = 0, counted = true;
+				count(l, nl);
 			}
 		}
+		else
+		{
+			// the digits that are not 0 on every assignment of the block: only they are transposed and summed
+			if (rest) --rest;
+			if (neg || dense)
+				for (int d = 0; d < ND; ++d)
+				{
+					__m512i t = a[7 * d];
+					for (int k = 7 * d + 1; k < 7 * d + 7 && k < K; ++k) t = _mm512_or_si512(t, a[k]);
+					alive[d] = _mm512_test_epi64_mask(t, t) != 0;
+				}
+			else
+				for (int d = 0; d < ND; ++d)
+				{
+					__m512i t = zero;
+					for (int q = atp[d]; q < atp[d + 1]; ++q) t = _mm512_or_si512(t, a[nzp[q]]);
+					alive[d] = _mm512_test_epi64_mask(t, t) != 0;
+				}
+		}
+		if (!counted) digits();
+		// The largest |e|. Few blocks reach the largest so far, so the block is first compared with
+		// it from the top bit down: eq are the assignments that equal it down to bit k. An assignment
+		// with a 1 where it has a 0 is above it, and with none left to equal it the block is done.
+		// Only the slices c that may be set are looked at. Where the largest so far has a bit at a
+		// slice between two of them, no assignment of the block equals it from there on.
+		const int *const c = look ? l : neg ? all.data() : nzp;
+		const int n = look ? nl : neg ? K : nn;
+		const bool gaps = look || (!neg && wz);
+		bool above = false;
+		__m512i eq = val;
+		int hi = K; // the slices from hi up are done
+		if (!look && (neg || dense)) // every slice was read and none is left out: no list and no gap
+			for (int k = K; k-- > 0;)
+			{
+				const bool some = _mm512_test_epi64_mask(eq, a[k]) != 0;
+				if ((wce[k >> 6] >> (k & 63)) & 1)
+				{
+					eq = _mm512_and_si512(eq, a[k]);
+					if (!some) break;
+				}
+				else if (some)
+				{
+					above = true;
+					break;
+				}
+			}
+		else
+			for (int q = n; q-- > 0;)
+			{
+				const int k = c[q];
+				if (gaps && bits(wce, k + 1, hi)) break;
+				hi = k;
+				const __m512i hit = _mm512_and_si512(eq, a[k]);
+				const bool some = _mm512_test_epi64_mask(hit, hit) != 0;
+				if ((wce[k >> 6] >> (k & 63)) & 1)
+				{
+					eq = hit;
+					if (!some) break;
+				}
+				else if (some)
+				{
+					above = true;
+					break;
+				}
+			}
 		if (!above)
 		{
-			if (_mm512_test_epi64_mask(eq, eq)) wce_count += ones(eq);
+			if (gaps && bits(wce, 0, hi)) return; // a bit of the largest so far at a slice that is 0 on the block
+			if (_mm512_test_epi64_mask(eq, eq) != 0) wce_count += ones(eq);
 			return;
 		}
 		// a new largest |e|: its bits from the top down, and the assignments that have it
-		__m512i most = any;
+		__m512i top = any;
 		std::fill(big.begin(), big.end(), 0);
-		for (int k = K; k-- > 0;)
-			if (_mm512_test_epi64_mask(most, a[k])) most = _mm512_and_si512(most, a[k]), big[k / 64] |= 1ull << (k % 64);
-		wce = big, wce_count = ones(most);
+		for (int q = n; q-- > 0;)
+		{
+			const int k = c[q];
+			const __m512i t = _mm512_and_si512(top, a[k]);
+			if (_mm512_test_epi64_mask(t, t) != 0) top = t, big[k / 64] |= 1ull << (k % 64);
+		}
+		wce = big, wce_count = ones(top), wz = false;
+		for (int k : zs) wz |= (big[k / 64] >> (k % 64)) & 1;
 	}
 };
 #endif
@@ -1820,6 +2209,7 @@ struct Schedule
 	std::vector<Group> groups;           // in the order they run
 	std::vector<std::vector<int>> steps; // steps[c]: the groups to run when c is the highest bit that changed
 	std::vector<int> eslot;              // the slot of each error bit
+	std::vector<char> ezero;             // the error bits that are the constant 0
 	int slots = 0, tables = 0;
 	double table_bytes = 0, share = 1; // share: instructions run a block, of all of them, as the schedule counts
 	std::vector<std::string> notes;    // the schedule in words, when asked for
@@ -2015,6 +2405,8 @@ static Schedule schedule(const Mapped &mp, const Target &tg, Jit &jit, bool cach
 			if (mp.ops[i].in[j] >= n && group_of[mp.ops[i].in[j] - n] != group_of[i]) shared[mp.ops[i].in[j] - n] = 1;
 	int next = n;
 	P.eslot.assign(K, -1);
+	P.ezero.assign(K, 0);
+	for (int k = 0; k < K; ++k) P.ezero[k] = mp.outs[k].val < 0 && !mp.outs[k].inv;
 	double run = 0;
 	for (Group &g : P.groups)
 	{
@@ -2914,10 +3306,12 @@ int main(int argc, char **argv)
 		uint64_t nonzero = 0, wce_count = 0;
 		double t_gates = 0, t_all = 0;
 	};
-	// SIM_PAIRS=1 keeps the counts of pairs on a processor that can do the digits
+	// SIM_PAIRS=1 keeps the counts of pairs below on a processor that can do the digits
 	int digits = 0; // the words of the register whose digits are used, or 0 for the pairs
 #if defined(__x86_64__)
-	if (__builtin_cpu_supports("gfni") && !std::getenv("SIM_PAIRS"))
+	const char *const sp = std::getenv("SIM_PAIRS");
+	const int pair_mode = sp ? std::atoi(sp) : -1; // with the digits: 0 never counts pairs in their place, 2 always
+	if (__builtin_cpu_supports("gfni") && pair_mode != 1)
 	{
 		if (W == 4 && __builtin_cpu_supports("avx2")) digits = 4;
 		if (W == 8 && __builtin_cpu_supports("avx512bw")) digits = 8;
@@ -2937,8 +3331,8 @@ int main(int argc, char **argv)
 		std::vector<int> live;
 		T.pair_ones.assign((size_t)K * K, 0), T.wce.assign(K / 64 + 1, 0);
 #if defined(__x86_64__)
-		DigitSums *ds = digits == 4 ? new DigitSums(K) : nullptr;
-		DigitSums8 *ds8 = digits == 8 ? new DigitSums8(K) : nullptr;
+		DigitSums *ds = digits == 4 ? new DigitSums(K, P.ezero, pair_mode) : nullptr;
+		DigitSums8 *ds8 = digits == 8 ? new DigitSums8(K, P.ezero, pair_mode) : nullptr;
 #endif
 		for (uint64_t blk = first; blk < last; ++blk)
 		{
@@ -3024,8 +3418,8 @@ int main(int argc, char **argv)
 			}
 		}
 #if defined(__x86_64__)
-		if (ds) ds->finish(), T.dsum = ds->sum, T.dprod = ds->prod;
-		if (ds8) ds8->finish(), T.dsum = ds8->sum, T.dprod = ds8->prod;
+		if (ds) ds->finish(), T.dsum = ds->sum, T.dprod = ds->prod, ds->pairs_into(T.pair_ones);
+		if (ds8) ds8->finish(), T.dsum = ds8->sum, T.dprod = ds8->prod, ds8->pairs_into(T.pair_ones);
 		delete ds, delete ds8;
 #endif
 		std::free(V);
